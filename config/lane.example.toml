@@ -1,0 +1,338 @@
+# Example lane configuration.
+#
+# Copy to lane.toml and edit. Nothing here is required to run the tests --
+# the simulated stack builds its own config.
+
+[lane]
+id        = "lane-1"
+site_id   = "site-1"
+# "entry" opens a session; "exit" closes one and the platform prices it.
+direction = "entry"
+
+# Below this confidence a plate is not one the lane stands behind: it is never
+# looked up in a rule or a register, and never becomes a stay's plate -- the
+# stay's plate is "unreadable". At an entry whose garage takes transients the
+# car is let in all the same; at a pass-only garage it is denied; at a garage
+# that has not said which it is, and at an exit, the lane takes its fallback
+# path instead of deciding. Raising it makes the lane more cautious; lowering
+# it lets the lane act on reads it is less sure about. It should never be
+# lowered to make a fallback rate look better.
+confidence_threshold = 0.85
+
+# How old cached rules may be before the lane stops trusting them -- and stops
+# holding the personal data in them. The lane keeps working with the internet
+# down; it does not keep trusting its registers forever with the internet down.
+# Past it, a garage that takes transients still opens for every car (the
+# garage's entry settings outlive the bound) and a car a register covered is no
+# longer recognised until the platform answers again; a pass-only garage keeps
+# its registers until then; a garage that has not said what it takes falls
+# back.
+rules_max_age_seconds = 86400
+
+# A pass-only garage's registers outlive the age above while the platform
+# cannot be reached -- there they are the only way a car gets in -- but not
+# for ever: this many days after the platform last confirmed them they go too,
+# and a car whose pass cannot be confirmed goes to a person. A platform that
+# refuses this lane outright (401, 403, 404) wipes them at once.
+pass_registers_offline_days = 7
+
+# How long a refused car's arming pictures wait for a crossing that may be
+# that car driving in anyway. Past it -- or when the plates, the reads below
+# the confidence or the appearance descriptors say it is another car, or the
+# comparison could not be made -- they go with no stay.
+refused_arming_seconds = 120
+
+# Where events are reported and the cache is refreshed from, when connectivity
+# allows. Never on the hot path. With this set, `serve` REQUIRES the device
+# token the platform issued for this lane, in the file `--platform-token-file`
+# names -- a file, never a value here, for the reason the act token gives
+# below. Unset, the lane is standalone: nothing is reported and nothing is
+# refreshed, and `serve` says so. HTTPS: the device token goes with every
+# request, so plain http is refused except to a platform on this box
+# (127.0.0.1, ::1, localhost). The token file must be readable by its owner
+# only (chmod 600), and the lane follows no redirect.
+server_url = "https://platform.example/api/lane-events"
+
+# THE TWO REFRESH CADENCES of the production loop. Both are PER-SITE SETTINGS
+# AND ASSUMPTIONS -- nothing in this package has measured a site.
+#
+# The SLOW one re-reads GET /lane/rules: the garage's rate plans, its space
+# class, each entitlement module's register and the full set of open stays.
+# Those change rarely. The trade it sets: a pass cancelled after the last
+# refresh gets one free exit before the cache catches up, against every
+# legitimate holder waiting on the network at every exit. It must be shorter
+# than rules_max_age_seconds above.
+rules_refresh_seconds = 300
+
+# The FAST one reads GET /lane/stays?since=<cursor>: every stay opened or
+# closed at the garage since the last read. READ THIS ONE TWICE: a car that
+# entered inside one of these intervals CANNOT BE PRICED AT THE BARRIER,
+# because its entry time has not reached the exit lane's cache yet. It leaves
+# the way it always has -- the barrier opens, the platform settles the stay at
+# the close (covered if a module it asks there covers it, priced through the
+# engine if none does), nothing is collected at the reader -- and the record
+# says so.
+# This number IS the size of that class in ordinary operation. A site that has
+# measured its own shortest entry-to-exit sets it from that; nothing here has.
+# It cannot exceed rules_refresh_seconds.
+# It is ALSO how long a lane the owner closes or reopens takes to act on it:
+# the closing and the owner's board ride this read as well as the slow one.
+stays_refresh_seconds = 5
+
+# Where the identification service answers. Unset, this lane identifies
+# nothing -- `serve` wires the stub identifier and every read is a fallback,
+# and says so. Set, the lane is an ordinary client of Vehicle ID at that
+# address, which is LOOPBACK on any real installation: identification runs on
+# the same box, and the lane has to work with the internet down.
+# vehicle_id_url = "http://127.0.0.1:8088"
+# The banned-car search's thresholds (U7f), stated to the identification
+# service as the platform's exit search states its own: no default, because no
+# operating point has been measured. Both or neither. Neither: this lane refuses
+# no car as banned.
+# banned_match_structure = 0.4
+# banned_match_colour    = 0.3
+
+# Where the decision cache lives ON DISK, so a lane that restarts while the
+# platform is unreachable decides from what it last held -- a power cut, a
+# watchdog, an update, with a car at the barrier. Unset, the cache is memory
+# only and a restart comes back holding nothing.
+#
+# THE FILE HOLDS PERSONAL DATA: every pass holder's and monthly vehicle's
+# identity at this garage, and every open stay's plate or ticket. Its bound is
+# rules_max_age_seconds above, and it is ONE number on purpose: the age past
+# which the lane stops trusting the cache is the age past which it stops
+# holding it -- wiped from memory and disk, on start and on every refresh
+# tick -- and the file is replaced whole on every refresh, so a plate that
+# left the register is gone from the box at the next read. The platform's
+# retention purge does not reach this file; this rule is what does.
+#
+# AN ABSOLUTE PATH, in a directory this process owns and nobody else can
+# write: a row in this file is `plate -> allow`, and a line somebody wrote by
+# hand opens the barrier for that plate. A path that fails that test refuses
+# to start, before the port opens. The file is 0600, the directory 0700.
+#
+# THE OUTBOX IS KEPT BESIDE IT, with a platform configured: every stay open
+# and close the platform has not taken yet, in decision-cache.outbox.sqlite
+# for the path below, so a restart during an outage loses none of them. Each
+# row is a plate or a ticket, held until the platform has it -- not bounded by
+# rules_max_age_seconds, because it is the money record on its way out.
+# cache_path = "/var/lib/lane-controller/decision-cache.sqlite"
+
+# How many UNDELIVERED events the outbox may hold before the health surface
+# reports `outbox_depth_growing` as `active`. A lane that cannot reach the
+# platform keeps working and keeps queueing; this is the depth at which that
+# stops being normal for this site.
+#
+# A PER-SITE SETTING AND AN ASSUMPTION -- nothing in this package measures how
+# deep a healthy lane's outbox gets, and this is not a measurement of one. It is
+# drawn well below the point at which the bounded log starts discarding entries,
+# so the code fires while a human can still act on it rather than after events
+# are already lost. A site whose link is normally down for hours raises it; a
+# site that wants to hear about a five-minute outage lowers it.
+outbox_depth_threshold = 1000
+
+# The most the pictures kept with entries may take of the outbox file, in
+# bytes. A CEILING, so the stays' opens and closes always have room: past it
+# the oldest pictures not yet sent are dropped, and each drop is counted
+# (`pictures_dropped` on `GET /v1/lane/events`). An assumption, not a
+# measurement: a box with a small disk lowers it. At least 16 MiB.
+outbox_pictures_max_bytes = 1073741824
+
+# How long `GET /v1/lane/health` may wait for the identification service's own
+# health route before answering `unknown` for `identity_service_degraded`.
+#
+# A PER-SITE SETTING AND AN ASSUMPTION -- nothing here measures how long a
+# loaded identification service takes to answer. What it IS drawn against is the
+# other side of the seam: this route is polled by a monitor, and a lane that
+# blocked on a THIRD machine for as long as its own consumers are willing to
+# wait would be published as a dead lane while it was up and serving. A hung
+# identification service costs this one field, not the whole payload.
+#
+# On timeout the entry is `unknown` -- nobody measured. Never `ok`, never
+# `active`.
+identity_health_timeout_s = 1.0
+
+# How old the decision named by `POST /v1/lane/vend` may be before the
+# completion is refused `decision_stale`. A completion is an answer to a driver
+# who is at the barrier NOW; one accepted against a ten-minute-old decision
+# opens the barrier for whoever happens to be there.
+#
+# A PER-SITE SETTING AND AN ASSUMPTION -- nothing in this package measures how
+# long an intercom conversation takes, and 120 is not a measurement of one. It
+# is the same number the gate agent uses for the case it speaks, and it is a
+# setting on both sides rather than a constant on either, so a site whose
+# intercom queue is long raises it in one place.
+completion_max_age_s = 120.0
+
+# How long PAST the confirmation window an assisted vend waits for the closing
+# loop driver to return before it stops waiting. Past it the transit is
+# `unconfirmable` with reason `loop_driver_timeout`, no session is opened, the
+# lane accepts completions again, and `closing_loops_never_firing` reads
+# `active` on the health surface.
+#
+# WITHOUT A BOUND, a loop driver that never returns leaves this lane refusing
+# every assisted vend `busy` until it is restarted, with `transit` reading
+# `pending` for ever -- which is also what a legitimate in-window transit reads,
+# so nothing on any surface says which of the two it is.
+#
+# A PER-SITE SETTING AND AN ASSUMPTION -- nothing here measures how late a loop
+# board answers. It is short because a driver that has not answered by now is a
+# fault rather than a slow answer: a LATE crossing is already handled, and the
+# window rule that exists for it decides that case.
+settle_grace_s = 5.0
+
+# How long an arming loop may read occupied, across this lane's own
+# observations, before `arming_loop_stuck_occupied` reads `active` -- which
+# refuses `POST /v1/lane/vend`, because a stuck loop tells the route's first
+# refusal that there is a car in front of the barrier. THE SAME BOUND governs
+# the deactivate loop and `deactivate_loop_stuck_occupied`: a loop stuck
+# occupied there holds every arming cycle, so the lane silently stops
+# photographing cars, and the same dwell says the same thing about it.
+#
+# A PER-SITE SETTING AND AN ASSUMPTION, and this one is worth reading twice:
+# NOTHING HAS MEASURED A DWELL. No site exists, no arrival has been timed, and
+# 600 seconds is not a measurement of how long a real vehicle waits at a real
+# barrier. It is drawn against what the code MEANS -- a car that has been on the
+# loop for ten minutes is a breakdown, a van somebody parked, or a loop reading
+# occupied with nothing on it. All three want a human.
+#
+# A site with a genuinely slow entry raises it, here, and the record says which
+# value was in force.
+arming_loop_max_occupied_s = 600.0
+
+# THE ACT TOKEN IS NOT CONFIGURED HERE. It is a FILE, named on the command line:
+#
+#     lane-controller serve --config lane.toml \
+#       --host 0.0.0.0 \
+#       --auth-token-file /etc/lane/read.token \
+#       --act-token-file  /etc/lane/act.token
+#
+# DECLARED, never defaulted, and never a value in this file: a credential in a
+# configuration file is a credential in every backup and every copy of it, and
+# a value on a command line is readable by every user on the box.
+#
+# Off loopback the service refuses to start without BOTH, and they must be two
+# different values. The read token buys the four GET routes; the act token buys
+# `POST /v1/lane/vend`, which pulses the vend relay. Each is 403 on the other's
+# routes, and either in a query string is 401.
+
+[camera]
+id               = "cam-1"
+# RTSP and PoE are required for any camera on this platform.
+rtsp_url         = "rtsp://user:password@192.0.2.10:554/h264Preview_01_main"
+frames_per_read  = 3
+
+[gate]
+# Momentary pulse on the vend relay. There is no close setting: the barrier
+# closes on its own safety closing loop, which is wired to the barrier. The
+# lane drives nothing on it; a lane that declares closing_loops = 1 ([loops]
+# below) READS it through its detector's second output.
+vend_pulse_ms = 500
+
+[loops]
+# THE LANE'S LOOP GEOMETRY, AND THIS IS THE STANDARD INSTALLATION, as the
+# installer drawings suggest it: TWO arming loops before the barrier, L1 under
+# the driver at the pay station (where an exit's card reader is) or pedestal and
+# L2 ahead of it, toward the barrier, 1.2 m apart, both under a car stopped at
+# the window; the optional third (deactivate) loop L0 behind those; and after
+# the barrier its own closing loop L3 (wired to the barrier, which closes on it)
+# and past that the confirmation pair L4/L5, 1.5 m apart, read by this lane,
+# with a 10 second window.
+#
+# THE DRAWINGS ARE A SUGGESTION. The installer sets the loop positions at the
+# site survey and they may move during the install (cabling, underground
+# services, the shape of the lane): write here what was actually installed.
+# Whatever the positions, two arming loops both covered by a car stopped at the
+# window, every two loops at least 1.2 m apart (the loop manual's minimum).
+#
+# EVERY VALUE HERE IS A PER-SITE SETTING AND AN ASSUMPTION -- nothing in this
+# package measures a spacing, and none of these is a
+# constant. They are published with the events they govern, under
+# `geometry_assumed`, so nobody reading the record can mistake them for
+# something that was measured here.
+#
+# ALL EIGHT KEYS ARE REQUIRED. There is no default for any of them: a file with
+# no [loops] table, or with one of these spelt wrong, is refused at startup and
+# told which key is missing. A defaulted geometry is indistinguishable from a
+# mistyped one -- both write `unconfirmable` on every session -- and only one of
+# them is a decision.
+
+# Arming loops BEFORE the barrier: 2, the standard installation, or 1.
+#
+# With 2 -- L1 and L2 in the drawings -- the lane arms only when BOTH read
+# occupied together, so an object has to SPAN the gap between them: a person
+# standing on one loop with a piece of metal cannot, and two masses at the right
+# spacing is a deliberate, slow, visible setup rather than a casual fraud. One
+# loop occupied alone arms nothing and is recorded (`arming_incomplete`).
+# arming_spacing_m is the gap between the two, edge to edge, as installed: 1.2 m
+# in the drawings, the loop manual's minimum. Both loops must lie under the
+# shortest vehicle the site serves, stopped at the window -- at setup, test with
+# the smallest car you expect.
+#
+# With 1 -- WEAKER: a single object on the one loop arms the lane. The lane
+# runs exactly as it did before the second loop existed and does NOT get the
+# spanning protection; it records `arming_loops: 1` on every vehicle so the
+# weakness is in the record rather than only in a document.
+arming_loops     = 2
+arming_spacing_m = 1.2
+
+# Loops AFTER the barrier that confirm the entry: 0, 1 or 2.
+#
+# With 2 -- the standard installation, and the one in the installer drawings --
+# the confirmation pair L4/L5 past the barrier's closing loop, read by this
+# lane's loop detector. Crossed A then B within the window, they confirm that a
+# vehicle-length object travelled FORWARD through the gate, and the pending
+# entry (or exit) is promoted; B then A is a vehicle BACKING OUT -- no session,
+# no occupancy, and an exit that backs out after paying is still the same stay.
+# Nothing in the window is HELD. That direction is why there are two: one loop
+# cannot tell a car driving through from one backing out. closing_spacing_m is
+# the distance between the two, 1.5 m by the drawings; adjust it to the site.
+#
+# With 1 -- a FALLBACK, for a lane with no pair: DIRECTION NOT KNOWN, A
+# BACKING-OUT CAR IS NOT SEEN. The loop is the barrier's own closing loop L3. It
+# stays wired to the barrier, which closes on it by itself; its loop detector's
+# second output goes to an input on this lane's control panel, read only (K3 in
+# the drawings). The loop reading a vehicle after the vend, inside the window,
+# confirms; a car that reaches it and then backs out is not seen, and that stay
+# simply has no exit, as any open stay. Declare closing_spacing_m = 0.0, because
+# there is no second loop to be apart from. Every event carries
+# `closing_loops: 1`, so the weaker lane is in the record.
+#
+# With 0, this lane cannot confirm anything: it opens its sessions as it always
+# did and marks every one of them `unconfirmable`, with an
+# `entry_unconfirmable` event beside it. That is a weaker lane, it says so on
+# every vehicle, and a site that wants it writes the 0 here itself.
+closing_loops     = 2
+closing_spacing_m = 1.5
+
+# How long after the vend the crossing may take before the entry is HELD.
+# Held is its own answer: never voided silently (that is the abandoned-ticket
+# fraud) and never turned into a session (that is a phantom occupant).
+confirmation_window_seconds = 10.0
+# THE DEACTIVATE LOOP, before the arming loops: 0 or 1. OPTIONAL -- the third
+# loop, for tailgaters; the drawings draw it (L0), dashed, as optional, so this
+# example declares it. A site without it declares 0, 0.0 and 0.0, and loses
+# only the hold below. While it reads occupied
+# the lane does not arm -- a second vehicle that close behind the one at the
+# barrier would follow it through, so the boom stays down until it backs off,
+# and the hold is recorded (`arming_suppressed` / `arming_suppression_ended`).
+#
+# THE RULE: it may not sit under the longest vehicle stopped at the barrier --
+# under that vehicle's own tail it holds the very car the lane is serving, for
+# ever. Both distances run back from the edge of the nearest arming loop:
+#   deactivate_spacing_m    to the near edge of this loop;
+#   longest_vehicle_tail_m  to the tail of the longest vehicle this lane admits,
+#                           stopped at the barrier.
+# The spacing must be MORE than the tail, or the lane refuses to start.
+#
+# The drawings' suggested lane, every distance measured back from the gate arm:
+# each loop 0.76 m long; the arming loop L2 centred at 1.98 m, 1.2 m past the
+# closing loop under the arm; L1, under the driver, centred at 3.96 m, 1.2 m
+# behind L2 -- so the NEAREST arming loop to this one is L1, its far edge at
+# 3.96 + 0.38 = 4.34 m; a Ford F-150 (6.20 m) stopped 1.0 m before the arm, so
+# its tail at 7.2 m; the third loop's near edge at 8.0 m. Tail
+# 7.2 - 4.34 = 2.86; spacing 8.0 - 4.34 = 3.66. A site measures its own: a lane
+# that admits longer vehicles declares its own tail.
+deactivate_loops       = 1
+deactivate_spacing_m   = 3.66
+longest_vehicle_tail_m = 2.86
