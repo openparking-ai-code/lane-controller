@@ -27,7 +27,7 @@ dependencies = [
   # lane's behaviour can change without a commit here. Bumping it is a
   # deliberate act with its own PR; `.github/scripts/check-rate-engine-pin.sh`
   # holds it to main.
-  "openparking-rate-engine @ git+https://github.com/openparking-ai-code/rate-engine@b23f4aa4c93de35b6486a3256c1b9acdfc253f69",
+  "openparking-rate-engine @ git+https://github.com/openparking-ai-code/rate-engine@9842723b053e7b33a57bc19f3262e2a196adb5e5",
 ]
 
 [project.optional-dependencies]
