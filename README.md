@@ -1,5 +1,7 @@
 # Open Parking AI — lane controller
 
+> **Vehicle ID is not in these repositories.** It is Open Parking AI's own vehicle identification service, which recognises a car from its pictures, colour, shape and plate together. Garage owners can use it **free, through an API**: ask for access at [openparking.ai](https://openparking.ai). Once we have confirmed you run a real garage, we send you your key.
+
 The software that runs one lane: the arming loops report a vehicle, cameras are
 read, the vehicle is identified, a decision is made from rules already on the
 box, the vend relay asks the barrier to open, and the loops after the barrier
