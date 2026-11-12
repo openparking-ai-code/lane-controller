@@ -2,11 +2,22 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review is listed because the heavy jobs below skip draft pull
+    # requests: marking one ready runs everything, and so does every push to it
+    # after that. Drafts cannot be merged.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
 permissions:
   contents: read
+
+# A newer push to the same pull request stops this workflow's older run on
+# it: that commit can no longer be merged. Runs on main are never stopped or
+# replaced: each has a group of its own (its commit).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -73,7 +84,8 @@ jobs:
         run: pytest -q
 
       - name: Collect what every fail-control job ran
-        if: always()
+        # Not on a draft: the fail-controls are skipped there (see `on:`).
+        if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
         uses: actions/download-artifact@v4
         with:
           pattern: fail-control-${{ matrix.python-version }}-*
@@ -84,14 +96,16 @@ jobs:
         # The add-up. The list of controls is the scripts on disk, not the
         # matrix below: a script added and left out of the matrix, one listed
         # twice, one that never reported (killed, cancelled, never scheduled)
-        # and one that went red are each named, and each is red.
-        if: always()
+        # and one that went red are each named, and each is red. Not on a draft.
+        if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
         run: |
           python .github/scripts/fail_controls_ran.py --self-test
           python .github/scripts/fail_controls_ran.py fail-controls
 
   fail-control:
     name: fail-control (${{ matrix.python-version }}, ${{ matrix.control }})
+    # Skipped on a draft pull request (see `on:`); runs on every other one and on main.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     strategy:
       # A RED CONTROL MAY NOT CANCEL ITS SIBLINGS: a cancelled one is a set of
