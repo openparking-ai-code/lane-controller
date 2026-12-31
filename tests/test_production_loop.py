@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from exit_world import OTHER_REGISTER_KEY, REGISTER_KEY
 from fake_platform import FakePlatform
 from lane_controller import CameraConfig, DecisionCache, EventQueue, GateConfig, LaneConfig, cli
 from lane_controller.config import DEFAULT_RULES_REFRESH_S, DEFAULT_STAYS_REFRESH_S, LOOP_KEYS
@@ -99,15 +100,15 @@ def test_the_cadences_and_the_identifier_address_are_read_from_the_file(tmp_path
 
 def test_load_payload_holds_plans_class_registers_and_the_stays_with_their_cursor():
     platform = FakePlatform()
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": A_REGISTER}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": A_REGISTER}
     platform.stay_opened("s-1", plate="CAR-1")
     cache = DecisionCache()
     assert sync_rules(platform, cache) is not None
     assert cache.plans == [{"plan_version": "flat-250-USD", "currency": "USD"}]
     assert cache.space_class == "standard"
-    assert cache.default_action == "allow"
-    assert cache.entitlements["garage_pass"]["register"] == A_REGISTER
-    assert "monthly_billing" not in cache.entitlements, "a module with no register is not held"
+    assert not hasattr(cache, "default_action"), "the old default is not held"
+    assert cache.entitlements[REGISTER_KEY]["register"] == A_REGISTER
+    assert OTHER_REGISTER_KEY not in cache.entitlements, "a module with no register is not held"
     assert cache.entitlements_complete is True
     assert list(cache.stays) == ["s-1"] and cache.stays["s-1"]["plate"] == "CAR-1"
     assert cache.stays_cursor == "1"
@@ -119,23 +120,23 @@ def test_a_module_the_platform_could_not_read_keeps_what_the_cache_already_held(
     carries no `register`; the cache keeps the last register it had, and says
     the read was incomplete. CONTROL: a register that IS present replaces."""
     platform = FakePlatform()
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": A_REGISTER}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": A_REGISTER}
     cache = DecisionCache()
     sync_rules(platform, cache)
-    held = cache.entitlements["garage_pass"]
+    held = cache.entitlements[REGISTER_KEY]
     # the outage
-    platform.entitlements["garage_pass"] = {
-        "consulted": True, "unavailable": "exit 2: GARAGE_PASS_DSN is not set", "exit_code": 2,
+    platform.entitlements[REGISTER_KEY] = {
+        "consulted": True, "unavailable": "exit 2: A_MODULE_DSN is not set", "exit_code": 2,
     }
     platform.entitlements["complete"] = False
     sync_rules(platform, cache)
-    assert cache.entitlements["garage_pass"] is held, "the outage replaced the register"
+    assert cache.entitlements[REGISTER_KEY] is held, "the outage replaced the register"
     assert cache.entitlements_complete is False
     # the control: a new register replaces the old one
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": {"registrations": []}}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": {"registrations": []}}
     platform.entitlements["complete"] = True
     sync_rules(platform, cache)
-    assert cache.entitlements["garage_pass"]["register"] == {"registrations": []}
+    assert cache.entitlements[REGISTER_KEY]["register"] == {"registrations": []}
     assert cache.entitlements_complete is True
 
 
@@ -242,17 +243,21 @@ def test_get_stays_asks_the_stays_route_with_and_without_a_cursor():
     # the whole client surface, so a new method is a deliberate addition. The
     # seventh, `claim_validation`, is the reader's: the validation claimed when
     # the phone is entered (platform 0019, amendment A1). The eighth,
-    # `post_picture`, is a picture kept with an entry (U7f). The six `exit`
+    # `post_picture`, is a picture kept with an entry (U7f). The seven `exit`
     # methods are the exit case: open it, ask how it stands, the driver's
-    # word, the fee to the reader, the fee taken off the reader, and the
-    # text receipt. `redeem_enrolment` is a registration QR scanned at the
-    # lane (1b).
-    assert sorted(m for m in vars(PlatformClient) if not m.startswith("_")) == [
+    # word, the fee to the reader, the fee taken off the reader, a phone
+    # typed while it waits claimed for a validation, and the text receipt.
+    # `redeem_enrolment` is a registration QR scanned at the lane (1b).
+    # `post_left_unpaid` is a car that left with nothing paid, and
+    # `post_listed_as_parked` an entry refusal of a car still listed as parked.
+    surface = [
         "claim_validation", "close_session", "exit_pay", "exit_pay_cancel", "exit_receipt",
-        "exit_word",
+        "exit_validation", "exit_word",
         "find_open_session", "get_exit", "get_rules", "get_stays", "open_exit",
-        "open_session", "post_events", "post_picture", "redeem_enrolment",
+        "open_session", "post_events", "post_left_unpaid", "post_listed_as_parked",
+        "post_picture", "redeem_enrolment",
     ]
+    assert sorted(m for m in vars(PlatformClient) if not m.startswith("_")) == surface
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 """The board: what this lane's screen may show while nothing else wants it.
 
-The rule (decided 2026-10-06): the gate agent shows special events and prices
-as well, so the display says what is going on, like a message board. The
+The rule (decided 2026-10-06): the lane's display shows special events and
+prices as well, so it says what is going on, like a message board. The
 lane does not draw anything -- a screen beside it does, through
 `GET /v1/lane/state` -- so this module answers one question: what is on the
 board NOW, as items in the order they are shown.
@@ -27,7 +27,7 @@ length the engine refuses to price is left out rather than shown as anything.
 
 What wins the screen -- a ticket, a fee, a closed lane's message, the board --
 is the screen's rule, not this one's: the board is published whatever the
-closing, and gate-agent decides.
+closing, and the screen decides.
 """
 
 from __future__ import annotations

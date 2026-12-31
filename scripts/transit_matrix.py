@@ -89,7 +89,7 @@ def build(*, direction="entry", closing_loops=2, crossings=(), identities=(), ar
         ),
     )
     cache = DecisionCache()
-    cache.load([Rule(plate="BANNED-1", allow=False)], default_action="allow")
+    cache.load([Rule(plate="BANNED-1", allow=False)])
     vend = RecordingVendOutput()
     controller = LaneController(
         config,

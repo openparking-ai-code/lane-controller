@@ -40,6 +40,15 @@ of the plate text. A low-confidence plate gives no characters at all: an ID
 the lane cannot stand behind is not sent as one. The driver's entry time and
 receipt phone go in one request each, and the phone is kept nowhere here.
 
+A PHONE TYPED WHILE THE CASE WAITS FOR PAYMENT is claimed for a validation
+first (platform 0019, 0037; `claim_typed_phone`), before any card: held, and
+the case's fee not carrying it yet, the case is asked again as the same stay
+(the controller, as a covered QR asks it), and the new case's fee is the
+lowered one. The number is held on the case IN MEMORY only -- never on an
+event, the outbox, a log line or disk -- and dropped with the case: it is also
+the number the text receipt goes to once paid. A number typed once the fee
+carries a validation, or after paying, is for the receipt only.
+
 AN EMPTY ID. The identity service does not fill the positioned characters,
 colour code or size yet (its contract for them has not landed), so a plate
 the lane could not stand behind opens a case with no ID fields at all. That
@@ -55,6 +64,14 @@ person opened at the lane -- has its payment taken off the reader through
 the platform, so the next car is never shown this car's fee: the lane's
 thread queues the cancel (`PendingCancels`), the drain's asks it, and no
 other case's fee goes to the reader until it is confirmed.
+
+A FEE MAY BE ON THE READER BEFORE THE LANE HEARS SO. A `/pay` whose answer is
+lost -- a timeout, a 5xx -- may still have handed the fee over. So before every
+`/pay` the case is marked "its fee may be on the reader" (`ExitCase.pay_asked`),
+and the mark is kept on disk with the pending cancels (`PendingCancels.mark`)
+before the request goes: every let-go of a marked case queues the cancel, and a
+restart asks it too. The platform answers `no_payment` when nothing needed
+cancelling, which is a confirmed cancel.
 """
 
 from __future__ import annotations
@@ -62,7 +79,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from .exit_pricing import PRICED, ExitPricing
@@ -131,6 +150,11 @@ NEEDS_PAY_ATTEMPTS = "payment_attempts"
 #: What a person is told when the reader answered `reader_busy`
 #: `EXIT_READER_BUSY` times in a row.
 NEEDS_READER_BUSY = "reader_busy"
+
+#: The platform's `why` for a case settled by a pass or monthly agreement.
+COVERED = "covered"
+#: The platform's `why` for a case settled by a payment.
+PAID = "paid"
 
 #: What `advance` answers.
 SETTLED = "settled"
@@ -210,8 +234,20 @@ class ExitCase:
     busy: int = 0
     #: When the arming loop first read clear under the waiting car, or None.
     clear_since: float | None = None
+    look_unchecked: bool = False
+    #: Whether this case was counted in `COVERS_HELD`.
+    held_counted: bool = False
     word_given: bool = False
     receipt_sent: bool = False
+    #: The case's pictures as an event names them (`events.picture_listing`):
+    #: a car that leaves unsettled is recorded with them (`left_unpaid`).
+    pictures: tuple = ()
+    #: The receipt was put on the driver's screen instead of texted
+    #: (`send_receipt`): the lane leaves it there rather than clearing the
+    #: screen behind the opening barrier.
+    receipt_on_screen: bool = False
+    #: The fee this case last showed the driver, for that receipt.
+    fee_seen: dict | None = None
     #: Whether the last ask went unanswered, so it is said once per outage.
     unanswered: bool = False
     #: The last refusal the driver should be told about, or None.
@@ -243,13 +279,110 @@ class ExitCase:
     qr_fresh_event: str | None = None
     #: Whether a person was told this car waits on an earlier car's payment.
     held_told: bool = False
+    #: Set BEFORE every `/pay`, and never cleared: from then on this case's fee
+    #: may be on the reader, whether or not the answer came back. A let-go of
+    #: a case with this set queues its cancel (`may_be_on_reader`).
+    pay_asked: bool = False
+    #: Called with the case just before each `/pay` goes: it keeps the mark
+    #: on disk first, and answers False when a person has taken the case
+    #: meanwhile, so no fee goes (`LaneController._mark_on_reader`). None: the
+    #: mark is in memory only.
+    on_pay: Callable[[ExitCase], bool] | None = field(default=None, repr=False, compare=False)
+    #: True while a `/pay` is on the network. A person who takes the case then
+    #: leaves its cancel to the end of the step (`LaneController._after_step`),
+    #: so the cancel is never asked before the `/pay` it is for has finished.
+    pay_in_flight: bool = False
+    #: THE PHONE THE DRIVER TYPED while the case waited for payment, and the
+    #: one that got the validation: held in memory on the case only, never
+    #: written anywhere, dropped with the case; the text receipt's number.
+    typed_phone: str | None = field(default=None, repr=False, compare=False)
+    validated_phone: str | None = field(default=None, repr=False, compare=False)
+    #: What the platform answered the last number claimed for a validation
+    #: (`held`, `not_found`, `not_linked`, `longer_than_a_day`), for a screen.
+    validation: str | None = None
+    #: A validation held that this case's fee does not carry yet: the case is
+    #: asked again (`LaneController._validation_asks_case_again`), its 503
+    #: waited out at `validation_retry_at`, at most `EXIT_QR_RETRIES` times.
+    validation_ask_again: bool = False
+    validation_retry_at: float | None = None
+    validation_retries: int = 0
+    #: The event id of the case a validation asks this case again as, kept
+    #: for its retries: the same request, answered with the same case.
+    validation_fresh_event: str | None = None
+    #: True once a validation has asked this car's case again: on the case
+    #: asked, and carried to the case it was asked as. A validation asks the
+    #: case again ONCE: a later held answer is for the receipt only.
+    validation_asked_again: bool = False
+    #: True when a held validation could not be put on the fee (the ask-again
+    #: refused, or let go after its waits): the fee stays as priced.
+    validation_not_applied: bool = False
+    #: The fee this case handed the reader (`{fee_minor, currency}`), read
+    #: from the case's answer to its `/pay`: the close reports it as
+    #: `reader_shown` when it carries a validation.
+    reader_fee: dict | None = None
+
+    @property
+    def may_be_on_reader(self) -> bool:
+        """Whether this case's fee may be on the reader: a `/pay` was asked
+        for it, answered or not."""
+        return self.pay_asked or self.sent_at is not None
+
+    @property
+    def cover_set_aside(self) -> bool:
+        """Whether the lane set a plate's cover aside for this car (the look
+        check, `ExitPricing.look_refused`): its plate covered it, its look or
+        its entry inside did not -- or the check was on and could not run
+        (`ExitPricing.look_unchecked`, a stale copy)."""
+        return (
+            self.look_unchecked
+            or bool(getattr(self.pricing, "look_refused", ()))
+            or bool(getattr(self.pricing, "look_unchecked", False))
+        )
+
+    def look_fields(self) -> dict:
+        """What every `POST /api/v1/lane/exits` for this car says of the look
+        check, while it holds: `look_refused`, the modules whose cover the
+        lane set aside (each once), and `look_unchecked: true` when the check
+        was on and no look was compared. Empty for every other car."""
+        fields: dict = {}
+        modules = []
+        for row in getattr(self.pricing, "look_refused", ()) or ():
+            module = row.get("module") if isinstance(row, dict) else None
+            if isinstance(module, str) and module not in modules:
+                modules.append(module)
+        if modules:
+            fields["look_refused"] = modules
+        if self.look_unchecked or getattr(self.pricing, "look_unchecked", False):
+            fields["look_unchecked"] = True
+        return fields
+
+    @property
+    def cover_refused(self) -> bool:
+        """A platform answer of settled-as-covered on a car whose cover the
+        lane set aside itself. The lane holds on its own: that answer settles
+        nothing, and the case is a person's. "Covered" is `why: covered`, and
+        also `why: paid` on a quote whose outcome is covered (the platform
+        answers `paid` when an earlier case's payment is credited against a
+        covered quote): no money was taken for this exit either way. A `paid`
+        on a priced quote is a real payment, and settles."""
+        if not (self.answer and self.answer.get("settled") is True and self.cover_set_aside):
+            return False
+        why = self.answer.get("why")
+        if why == COVERED:
+            return True
+        fee = self.answer.get("fee")
+        return why == PAID and isinstance(fee, dict) and fee.get("outcome") == COVERED
 
     @property
     def needs(self) -> str | None:
+        if self.cover_refused:
+            return NEEDS_PERSON
         return None if self.answer is None else self.answer.get("needs")
 
     @property
     def settled(self) -> bool:
+        if self.cover_refused:
+            return False
         return bool(self.answer and self.answer.get("settled") is True)
 
     @property
@@ -259,10 +392,29 @@ class ExitCase:
     def view(self) -> dict:
         """What the exit display shows while the case waits."""
         fee = (self.answer or {}).get("fee")
+        if fee:
+            self.fee_seen = fee
         view = {"needs": self.needs, "fee": fee}
         if self.refused:
             view["refused"] = self.refused
+        if self.validation:
+            view["validation"] = self.validation
+        if self.validation_not_applied:
+            view["validation_not_applied"] = True
         return view
+
+    def receipt_view(self) -> dict:
+        """What the exit display shows when the text receipt the driver asked
+        for cannot be sent: the line saying so, and the receipt itself -- what
+        was paid, as the platform answered it. No phone, no plate."""
+        return {
+            "needs": None,
+            "fee": (self.answer or {}).get("fee") or self.fee_seen,
+            "paid": True,
+            "receipt_on_screen": True,
+            "text_receipt": TEXT_RECEIPT_UNAVAILABLE,
+            "message": dict(TEXT_RECEIPT_UNAVAILABLE_LINE),
+        }
 
 
 class LoopWatch:
@@ -360,6 +512,33 @@ def has_offset(entry_at: str) -> bool:
     return parsed.utcoffset() is not None
 
 
+#: THE LOOK CHECK'S HELD COVERS: how many cases a platform's "covered" did
+#: not settle, because the lane set the cover aside (`look_refused`) or could
+#: not compare the look with the check on (`look_unchecked` -- a plate read
+#: below the confidence, a stale copy). Each case counted once, by lane id.
+COVERS_HELD: Counter[tuple[str, str]] = Counter()
+
+
+def covers_held(lane_id: str | None) -> dict[str, int]:
+    """This lane's held covers since the process started, by why."""
+    return {why: n for (lane, why), n in COVERS_HELD.items() if lane == str(lane_id)}
+
+
+def _look_kwargs(case: ExitCase) -> dict:
+    """`look=` for `open_exit`, only when there is something to say: a
+    platform client written before the look check takes the call unchanged."""
+    look = case.look_fields()
+    return {"look": look} if look else {}
+
+
+def count_held(case: ExitCase, lane_id: str | None) -> None:
+    """Count this case in `COVERS_HELD` once, when its cover is held."""
+    if case.cover_refused and not case.held_counted:
+        case.held_counted = True
+        why = "look_refused" if getattr(case.pricing, "look_refused", ()) else "look_unchecked"
+        COVERS_HELD[(str(lane_id), why)] += 1
+
+
 def advance(case: ExitCase, platform, display: ExitDisplay | None, *, now: float) -> str:
     """One step of the case: open it, or ask how it stands; then do what it
     needs that the lane can do. `SETTLED` when the barrier may open,
@@ -375,6 +554,7 @@ def advance(case: ExitCase, platform, display: ExitDisplay | None, *, now: float
                 exit_at=case.exit_at,
                 session_id=case.session_id,
                 id_fields=case.fields,
+                **_look_kwargs(case),
             ))
             case.exit_id = case.answer["id"]
         elif case.asked_at is not None and now - case.asked_at < EXIT_POLL_SECONDS:
@@ -410,6 +590,10 @@ def _act(case: ExitCase, platform, display: ExitDisplay | None, *, now: float) -
     word."""
     needs = case.needs
     if needs == NEEDS_PAYMENT:
+        if not case.taken and claim_typed_phone(case, platform, display):
+            # HELD, AND THIS CASE'S FEE DOES NOT CARRY IT: the case is asked
+            # again for the lowered fee, and no fee goes to the reader now.
+            return
         payment = case.answer.get("payment") or {}
         if payment.get("status") not in (None, "open"):
             return
@@ -436,6 +620,13 @@ def _act(case: ExitCase, platform, display: ExitDisplay | None, *, now: float) -
         )
         if not due:
             return
+        # THE FEE MAY BE ON THE READER FROM HERE ON, answered or not: a `/pay`
+        # whose answer is lost may still have handed it over. Marked, and kept
+        # on disk, before the request goes.
+        case.pay_asked = True
+        if case.on_pay is not None and not case.on_pay(case):
+            # A person took the case while the mark was written: no fee goes.
+            return
         try:
             answer, sent = platform.exit_pay(case.exit_id)
         except PlatformRejected as err:
@@ -445,8 +636,14 @@ def _act(case: ExitCase, platform, display: ExitDisplay | None, *, now: float) -
                 case.busy += 1
             case.sent_at = now
             return
+        finally:
+            case.pay_in_flight = False
         case.answer = _own(case, answer)
         case.sent_at = now
+        if sent is True:
+            # ONLY WHEN THE READER TOOK IT: a fee the platform says it did not
+            # hand over, or cannot say ("unknown"), is not what the reader showed.
+            case.reader_fee = reader_fee_of(case)
         case.busy = 0
         case.paid_after = failure
         if sent is True or sent == "unknown":
@@ -474,19 +671,132 @@ def _act(case: ExitCase, platform, display: ExitDisplay | None, *, now: float) -
         case.refused = None
 
 
-def send_receipt(case: ExitCase, platform, display: ExitDisplay | None) -> bool:
-    """A text receipt for a paid case, when the driver gave a phone: once,
-    best effort, the number passed on and kept nowhere. True when sent."""
-    if display is None or case.receipt_sent or case.why != "paid" or case.exit_id is None:
+#: What the platform answers a claimed phone that has a validation for the stay.
+VALIDATION_HELD = "held"
+#: The ledger line's code for a validation (platform `validations.js`).
+VALIDATION_LINE = "validation"
+#: Why a case is asked again (`LaneController._open_superseding`).
+ASKED_FOR_QR = "qr"
+ASKED_FOR_VALIDATION = "validation"
+
+
+def carries_validation(case: ExitCase) -> bool:
+    """Whether the case's fee already carries a validation line."""
+    fee = (case.answer or {}).get("fee") or {}
+    return any(
+        isinstance(line, dict) and line.get("code") == VALIDATION_LINE
+        for line in fee.get("breakdown") or []
+    )
+
+
+def reader_fee_of(case: ExitCase) -> dict | None:
+    """`{fee_minor, currency}` of the fee in the case's answer, or None when
+    it names no whole fee. Read as it came, never added up."""
+    fee = (case.answer or {}).get("fee") or {}
+    minor, currency = fee.get("fee_minor"), fee.get("currency")
+    if not isinstance(minor, int) or isinstance(minor, bool) or not isinstance(currency, str):
+        return None
+    return {"fee_minor": minor, "currency": currency}
+
+
+def claim_typed_phone(case: ExitCase, platform, display: ExitDisplay | None) -> bool:
+    """A phone the driver typed while the case waits for payment, claimed for
+    a validation on the case's stay, once per number typed, before any card
+    (platform 0019, 0037). True when the claim is held and this case's fee
+    does not carry it yet: the case is to be asked again.
+
+    The number is held on the case in memory -- for the receipt too -- and
+    sent in one direct request, never queued. Once the fee carries a
+    validation line a number is for the receipt only. Not reached, refused
+    (409), or too many tries (429): the fee as priced, the case goes on, and
+    nothing is asked again. No log line or event names the number.
+    """
+    if display is None or case.exit_id is None:
         return False
     phone = display.receipt_phone()
+    if phone is None:
+        return False
+    case.typed_phone = phone
+    claim = getattr(platform, "exit_validation", None)
+    if claim is None or carries_validation(case) or case.validation_asked_again:
+        # A fee that carries a validation, or a car whose case a validation
+        # has already asked again: the number is the receipt's only.
+        return False
+    try:
+        answer = claim(case.exit_id, phone)
+    except (PlatformUnreachable, PlatformRejected) as err:
+        log.info("exit case: a typed phone was not claimed for a validation: %s",
+                 getattr(err, "code", None) or getattr(err, "status", None))
+        return False
+    case.validation = answer.get("outcome")
+    if case.validation != VALIDATION_HELD:
+        return False
+    case.validated_phone = phone
+    if answer.get("on_this_case") is True:
+        return False
+    if payment_status(case) not in SUPERSEDE_PAYMENTS:
+        # A card is being taken, or was: that fee is never lowered here.
+        case.validation_not_applied = True
+        log.warning("exit case: a validation is held but is not on the fee (a card is already "
+                    "on it); the fee stays as priced and the platform gives the validation back "
+                    "at the close")
+        return False
+    case.validation_ask_again = True
+    case.validation_retries = 0
+    case.validation_retry_at = None
+    log.info("exit case: a validation is held for this stay; the case is asked again")
+    return True
+
+
+#: The platform's name for "the receipt for this payment was already sent"
+#: (409 on the receipt route): the one refusal that is not a text that failed.
+#: The driver has their text, so the screen says nothing about it.
+RECEIPT_ALREADY_SENT = "receipt_sent"
+#: What the view says of the text receipt when it did not go.
+TEXT_RECEIPT_UNAVAILABLE = "unavailable"
+#: THE LINE THE DRIVER SEES THEN, word for word, at no text credits and for a
+#: text receipt that failed for any other reason. English is approved. No
+#: other language is here: a translation needs its wording approved first, so
+#: a display shows this line as it is until one is.
+TEXT_RECEIPT_UNAVAILABLE_LINE = {"en": "Text receipts aren't available right now."}
+
+
+def text_did_not_go(code: str | None) -> bool:
+    """Whether a receipt call that raised is a text that did not go. Every
+    failure is -- no credits, texts off, a number outside the United States
+    and Canada, the provider refusing it, the platform not reached -- except
+    the platform saying the receipt was already sent."""
+    return code != RECEIPT_ALREADY_SENT
+
+
+def send_receipt(case: ExitCase, platform, display: ExitDisplay | None) -> bool:
+    """A text receipt for a paid case, when the driver gave a phone: once,
+    best effort, the number passed on and kept nowhere. True when sent.
+
+    WHEN THE TEXT DID NOT GO, for any reason (`text_did_not_go`) -- the
+    account has no text credits left, texts are off, the number is outside
+    the United States and Canada, the provider refused it, the platform could
+    not be reached -- the driver who typed a number is told, on the screen,
+    with the receipt shown there instead (`ExitCase.receipt_view`). Nothing
+    is asked of the driver, and the reason is not shown. The one answer that shows nothing is
+    the platform saying the receipt was already sent: that driver has it.
+    """
+    if display is None or case.receipt_sent or case.why != "paid" or case.exit_id is None:
+        return False
+    # ONE PHONE, BOTH USES: the number that got the validation; else the last
+    # number typed -- after paying, or while the case waited.
+    phone = case.validated_phone or display.receipt_phone() or case.typed_phone
     if phone is None:
         return False
     case.receipt_sent = True
     try:
         platform.exit_receipt(case.exit_id, phone)
     except (PlatformUnreachable, PlatformRejected) as err:
-        log.info("exit case: the text receipt was not sent: %s", getattr(err, "code", None))
+        code = getattr(err, "code", None)
+        log.info("exit case: the text receipt was not sent: %s", code)
+        if text_did_not_go(code):
+            case.receipt_on_screen = True
+            display.show_exit(case.receipt_view())
         return False
     return True
 
@@ -534,6 +844,14 @@ NEEDS_CANCEL_REFUSED = "cancel_refused"
 EXIT_FEE_HELD_TELL_SECONDS = 20.0
 #: What a person is told then, naming the waiting car's own case.
 NEEDS_FEE_HELD = "fee_held"
+
+#: The longest the lane's thread waits for the outbox file to take a case's
+#: "its fee may be on the reader" mark before the `/pay` goes
+#: (`PendingCancels.mark`). Past it the fee goes anyway and the mark reaches the
+#: disk when the disk catches up: a slow disk never keeps a driver from paying.
+#: A default chosen in building, not a decided rule: a healthy disk writes the mark in
+#: milliseconds, and one second is the most a car waits for it.
+EXIT_PAY_MARK_WAIT_SECONDS = 1.0
 
 #: What a person is told when a registration QR covers the car at the exit
 #: but its case names no stay the lane can ask again (`stay_of`): no stay was
@@ -587,11 +905,12 @@ LET_OUT_AUTHORITIES = frozenset({"display_code_confirmed", "human_open_now",
 def cancel_on_reader(case: ExitCase, platform) -> str | None:
     """Cancel the case's payment at Stripe and take it off the lane's reader,
     through the platform (`/exits/:id/pay/cancel`): the lane let the case go,
-    or a person opened for it. Only a case whose fee was handed to the reader;
-    None for any other. One ask, on the caller's thread: the lane itself no
-    longer calls this -- it queues the cancel on `PendingCancels`, and the
-    drain asks (`cancel_payment`) until the platform confirms; a failed
-    cancel is never dropped (it once left another car's fee on the reader).
+    or a person opened for it. Only a case whose fee may be on the reader (a
+    `/pay` was asked, answered or not); None for any other. One ask, on the
+    caller's thread: the lane itself no longer calls this -- it queues the
+    cancel on `PendingCancels`, and the drain asks (`cancel_payment`) until
+    the platform confirms; a failed cancel is never dropped (it once left
+    another car's fee on the reader).
 
     A card that had already paid (`exit_paid`) is not a failure: the platform
     has the case settled as paid, and nothing was canceled. It opens nothing
@@ -599,7 +918,7 @@ def cancel_on_reader(case: ExitCase, platform) -> str | None:
     person has opened, and the barrier opens for a paid case only through
     `_let_out`, for the car still on the loop. A card still being authorised
     (`payment_in_progress`) opens nothing either."""
-    if platform is None or case.exit_id is None or case.sent_at is None:
+    if platform is None or case.exit_id is None or not case.may_be_on_reader:
         return None
     return cancel_payment(case.exit_id, platform)
 
@@ -656,6 +975,12 @@ class PendingCancels:
     (`EventQueue.keep_cancel`) when it has a store, so a restart asks again
     for every one -- due at once.
 
+    AND THE CASES WHOSE FEE MAY BE ON THE READER (`mark`): kept on disk the
+    same way before their `/pay` goes, but not asked while the case is the
+    car's. A let-go turns the mark into a cancel (`add`); a case let out once
+    settled drops it (`unmark`); a restart asks every mark it finds, because
+    no case outlives the process.
+
     Two threads meet here: the lane's adds a cancel that failed, the drain's
     asks again (`LaneController.retry_cancels`). One lock, never held across
     a network call."""
@@ -665,6 +990,8 @@ class PendingCancels:
         self._events = events
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
+        #: Live cases whose fee may be on the reader: on disk, not asked.
+        self._marked: set[str] = set()
         held = events.held_cancels() if events is not None else []
         now = clock()
         for exit_id in held:
@@ -674,11 +1001,39 @@ class PendingCancels:
         """A cancel to ask, due at once. The lane's thread only queues it
         here; the drain's asks (`LaneController.retry_cancels`)."""
         with self._lock:
+            self._marked.discard(exit_id)
             if exit_id in self._pending:
                 return
             self._pending[exit_id] = _Pending(attempts=0, due=self._clock())
         if self._events is not None:
             self._events.keep_cancel(exit_id, self._clock())
+
+    def mark(self, exit_id: str) -> None:
+        """This live case's fee may be on the reader from now on: kept on disk
+        as a cancel a restart asks, waiting at most
+        `EXIT_PAY_MARK_WAIT_SECONDS` for the disk to take it, and not asked
+        while the case is the car's. Once per case."""
+        with self._lock:
+            if exit_id in self._pending or exit_id in self._marked:
+                return
+            self._marked.add(exit_id)
+        if self._events is None:
+            return
+        self._events.keep_cancel(exit_id, self._clock())
+        if not self._events.written_so_far(EXIT_PAY_MARK_WAIT_SECONDS):
+            log.warning("exit case: the outbox file did not take the mark that a fee may be "
+                        "on the reader within %.1fs; the fee goes to the reader, and the mark "
+                        "is written when the disk catches up", EXIT_PAY_MARK_WAIT_SECONDS)
+
+    def unmark(self, exit_id: str | None) -> None:
+        """A marked case let out once settled: there is nothing to cancel for
+        it (the platform's close takes any open payment off), and its mark is
+        dropped from memory and disk."""
+        with self._lock:
+            known = exit_id in self._marked and exit_id not in self._pending
+            self._marked.discard(exit_id)
+        if known and self._events is not None:
+            self._events.forget_cancel(exit_id)
 
     def others(self, exit_id: str | None) -> bool:
         """Whether a cancel for any OTHER case is still unconfirmed: that
@@ -707,6 +1062,7 @@ class PendingCancels:
     def settle(self, exit_id: str) -> None:
         """Confirmed, or refused for good: never asked again."""
         with self._lock:
+            self._marked.discard(exit_id)
             known = self._pending.pop(exit_id, None) is not None
         if known and self._events is not None:
             self._events.forget_cancel(exit_id)

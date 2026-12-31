@@ -5,8 +5,10 @@ rules already on the box; the server is how the cache gets refreshed and where
 events are reported afterwards, never something the barrier waits on.
 
 THE ENTRY, BY WHAT THE GARAGE TAKES. The rule, 2026-10-26: a garage
-that takes transients opens for every car -- the pictures and what was seen
-are the record, and there is no reason not to open -- and a garage that is
+that takes transients opens for every car it holds a record of -- the pictures
+and what was seen are the record, and there is no reason not to open (a car
+with no picture is the one exception: NO RECORD, NO OPENING, below) -- and a
+garage that is
 monthly and pass only opens for the cars its registers cover today and keeps
 the gate shut for every other. A pass-only garage's car whose pass this lane
 cannot confirm -- its plate unread or read below the confidence, or no
@@ -19,19 +21,42 @@ answer and rules past their age are not reasons to call a person at a garage
 that takes transients. What still keeps the gate shut is the garage full
 (`closed: full`, which still lets in a car a register covers), the owner's
 closing to everyone, a car on the banned list (`controller._banned`), an
-owner's per-plate deny rule, and -- at a pass-only garage -- a car read with
-confidence that no register covers. Nothing present is still no open. A
+owner's per-plate deny rule, a car the lane holds no record of at all -- no
+picture and no plate read at its confidence (`Fallback.NO_PICTURE`: a person
+decides) -- and, at a pass-only garage, a
+car read with confidence that no register covers. Nothing present is still no open. A
 garage that has not stated it, and every exit, decide exactly as before.
+
+ONE SETTING DECIDES (2026-11-08): `transient_available` and nothing else.
+The garage's old `default_action` ("a plate it does not know: let it in /
+keep it out") no longer decides anything here: a car with no rule is the
+ordinary daily parker. A platform that still sends the field, and a cache on
+disk that still holds it, are read without error and the value is ignored.
+
+NO RECORD, NO OPENING (2026-11-09): a car is known by
+the combination -- its pictures, colour, shape and plate. At a garage that
+takes transients, the opening every car gets needs a RECORD of the car: its
+pictures, or a plate read at the lane's confidence. A plate read clearly is
+part of the record (not yet decided), so a
+car read clearly with no picture is NOT held: it follows the ordinary rules
+and its stay says no picture was taken. With NO record at all -- no picture
+and no plate read at the lane's confidence -- the decision is `fallback` /
+`no_picture`: the gate stays shut and a PERSON decides. No registration QR
+opens it and no display code completes it (`vend.needs_a_person`); either of
+a person's two words does.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from .interfaces import VehicleIdentity
+
+log = logging.getLogger(__name__)
 
 
 class Outcome(StrEnum):
@@ -55,6 +80,10 @@ class Fallback(StrEnum):
 
     LOW_CONFIDENCE = "low_confidence"
     NO_PLATE_READ = "no_plate_read"
+    #: No longer decided (2026-11-08): it was a car read with confidence and
+    #: no rule at a garage whose old default was neither allow nor deny. A car
+    #: with no rule is now the ordinary daily parker. Kept so the contract's
+    #: list of codes, and a consumer that knows it, do not change.
     UNKNOWN_VEHICLE = "unknown_vehicle"
     STALE_RULES = "stale_rules"
     #: No read was obtained AT ALL: the identification engine was not reached,
@@ -71,6 +100,16 @@ class Fallback(StrEnum):
     #: lane's response is the same for all of them (a human, never a guess) and
     #: a member per cause would be a set of codes nobody can act on differently.
     ENGINE_UNREACHABLE = "engine_unreachable"
+    #: NO PICTURE OF THE CAR (2026-11-09): at a garage that takes transients,
+    #: the camera handed the lane no picture, so there is no record to open
+    #: on and a person decides. ITS OWN CODE, whatever else was or was not
+    #: read: what kept the gate shut is the missing picture -- a car whose
+    #: plate was read clearly is not an unclear plate, and a driver must not
+    #: be told to do something about a plate when the camera is the fault.
+    #: A display code does not complete it (`vend.needs_a_person`); a
+    #: person's word does. A consumer that does not know this code escalates
+    #: to a person, which is the answer it is for.
+    NO_PICTURE = "no_picture"
     #: THE OWNER CLOSED THIS LANE, and the car in front of it is not one the
     #: closing lets in: closed to everyone, or closed `full` and no pass or
     #: monthly register covers this car today. The lane opens for it by
@@ -218,9 +257,9 @@ def normalise_identity(text: str) -> str:
     has an I or an O matches their own pass or agreement instead of paying as
     a stranger on every visit.
 
-    AN ASSUMPTION, STATED: garage-pass stores an identity as the registrar
-    typed it and monthly-billing folds it under the garage's own rule
-    (`identity_normalised`), and the lane knows neither rule. This folding is
+    AN ASSUMPTION, STATED: a module may store an identity as the registrar
+    typed it, or fold it under the garage's own rule (`identity_normalised`),
+    and the lane knows neither rule. This folding is
     the widest reading both admit, so a holder is not sent to pay over a
     hyphen. AND NOTHING CATCHES IT WHEN IT IS TOO WIDE. A `covered` decision
     is consumed by the platform's close without either door being asked
@@ -237,12 +276,9 @@ def normalise_identity(text: str) -> str:
 
 
 def _register_heads(module: str, register: dict) -> dict[str, dict]:
-    """The pass or agreement entries of a register, by id, as the modules'
-    `show-garage-register` verbs list them (garage-pass G27: `passes[]` keyed
-    `pass`; monthly-billing G48: `agreements[]` keyed `agreement`)."""
-    if module == "garage_pass":
-        return {p.get("pass"): p for p in register.get("passes") or [] if p.get("pass")}
-    return {a.get("agreement"): a for a in register.get("agreements") or [] if a.get("agreement")}
+    """The entries of a module's register the rows name, by id, as the
+    attached coverage check reads them. None with no check attached."""
+    return {}
 
 
 #: The default ceiling on a pass-only garage's registers kept past the cache's
@@ -273,17 +309,15 @@ def garage_admits(cache: DecisionCache) -> str | None:
     """What this garage takes at its entry, or None when it has not said.
 
     `transient_available: false` is a monthly/pass-only garage. `true` is a
-    garage that takes transients -- unless its default for a car with no rule
-    is `deny`, which is an operator saying in so many words that strangers are
-    not let in; read as pass-only, so a covered car still opens and no other
-    car does (the stricter of the two readings, and the one that never opens a
-    gate the owner set to deny). None -- a lane that has never been told, a
-    platform older than the field -- decides exactly as before.
+    garage that takes transients. Nothing else is asked: the old per-garage
+    default for a car with no rule no longer turns `true` into pass-only.
+    None -- a lane that has never been told, a platform older than the field,
+    a garage that has not stated it -- decides exactly as before.
     """
     if cache.transient_available is False:
         return ADMITS_PASSES_ONLY
     if cache.transient_available is True:
-        return ADMITS_PASSES_ONLY if cache.default_action == "deny" else ADMITS_TRANSIENTS
+        return ADMITS_TRANSIENTS
     return None
 
 
@@ -371,6 +405,14 @@ def spaces_from_payload(raw) -> int | None:
     return raw
 
 
+def lane_id_from_payload(raw) -> str | None:
+    """This lane's id as the platform names it, or None when it names none
+    or names it in a shape this build cannot read."""
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def transient_from_payload(raw) -> bool | None:
     """The garage's `transient_available` as the payload (or the disk) holds
     it: True or False, and None for anything else -- absent, null, or a value
@@ -431,11 +473,6 @@ class DecisionCache:
         #: `durable.DurableStore`, or None. Anything with `read() -> dict|None`,
         #: `write(dict)` and `wipe()`.
         self._store = store
-        # What to do with a confidently-read plate that has no rule. None means
-        # fall back -- the safe default, and the one that applies until the
-        # platform has said otherwise. A transient garage syncs "allow"; a
-        # permit-only garage will sync nothing and keep falling back.
-        self.default_action: str | None = None
         # The owner's "pass holders only" (`transient_available`), as the
         # payload states it: False when this garage takes no other driver,
         # True when it does, None when the payload says nothing -- a platform
@@ -466,9 +503,17 @@ class DecisionCache:
         # module the platform could not read (`unavailable`, no `register`)
         # keeps what this cache already held, because an outage is not an
         # empty register and a cache that emptied itself on one would send
-        # every pass holder to pay at the next exit.
+        # every pass holder to pay at the next exit. KEPT FOR A BOUNDED TIME:
+        # a register unconfirmed for longer than `register_limit_s` is dropped
+        # from memory and disk (`_drop_unconfirmed_registers`). A module the
+        # payload says is NOT LINKED, or does not carry at all, holds an empty
+        # register at once.
         self.entitlements: dict[str, dict] = {}
         self.entitlements_complete: bool | None = None
+        #: When each module's register last ARRIVED: the rules read that
+        #: carried it. Set only then -- an answer that renews the cache but
+        #: carries no register for the module does not renew this.
+        self._register_confirmed_at: dict[str, float] = {}
         # The garage's open stays, by session id, and the cursor the next
         # delta continues from. The full set arrives with the rules (the slow
         # cadence); the deltas arrive on their own (the fast cadence), closed
@@ -481,6 +526,12 @@ class DecisionCache:
         # in the garage's currency.
         self.timezone: str | None = None
         self.currency: str | None = None
+        # THIS LANE'S ID AS THE PLATFORM NAMES IT (`lane_id` in /lane/rules):
+        # the lane the platform names when it asks the pass module about an
+        # exit here, and so the one a pass's stated lanes are compared with at
+        # the exit (`exit_pricing.pass_lane_covers`). None until a payload
+        # names it. Not the configured `[lane] id`, which is this box's own.
+        self.lane_id: str | None = None
         # THIS LANE, OPEN OR CLOSED BY THE OWNER, and the owner's board for
         # it (platform 0026, 0030). Both ride the FAST read as well as the
         # slow one, so a closing reaches the barrier inside one stays cadence;
@@ -514,6 +565,9 @@ class DecisionCache:
         # index work only -- never across the disk or the network -- so the
         # lane thread waits on nothing but a few assignments.
         self._stays_lock = threading.Lock()
+        #: Whether the store held anything at start (`_restore`): what the
+        #: serve banner reports as "restored".
+        self.restored = False
         if self._store is not None:
             self._restore()
 
@@ -521,11 +575,9 @@ class DecisionCache:
         self,
         rules: list[Rule],
         *,
-        default_action: str | None = None,
         now: float | None = None,
     ) -> None:
         self._rules = {r.plate.upper(): r for r in rules}
-        self.default_action = default_action
         self._refreshed_at = time.time() if now is None else now
         self._persist()
 
@@ -538,7 +590,6 @@ class DecisionCache:
                 {"plate": r.plate, "allow": r.allow, "rate_plan": r.rate_plan}
                 for r in self._rules.values()
             ],
-            "default_action": self.default_action,
             "transient_available": self.transient_available,
             "refreshed_at": self._refreshed_at,
             "plans": self.plans,
@@ -547,10 +598,12 @@ class DecisionCache:
             "tax_sets": self.tax_sets,
             "entitlements": self.entitlements,
             "entitlements_complete": self.entitlements_complete,
+            "register_confirmed_at": dict(self._register_confirmed_at),
             "stays": self.stays,
             "stays_cursor": self.stays_cursor,
             "stays_refreshed_at": self.stays_refreshed_at,
             "timezone": self.timezone,
+            "lane_id": self.lane_id,
             "currency": self.currency,
             "lane": self.lane,
             "board": self.board,
@@ -568,7 +621,9 @@ class DecisionCache:
         when the platform last confirmed them."""
         self.entitlements = dict(state.get("entitlements") or {})
         self.entitlements_complete = state.get("entitlements_complete")
+        self._register_confirmed_at = _confirmed_from_state(state, fallback=confirmed_at)
         self.timezone = state.get("timezone")
+        self.lane_id = lane_id_from_payload(state.get("lane_id"))
         self._registers_past_bound = True
         self._registers_confirmed_at = float(confirmed_at) if confirmed_at is not None else None
         self._reindex_coverage()
@@ -580,6 +635,7 @@ class DecisionCache:
         held = bool(self.entitlements)
         self.entitlements = {}
         self.entitlements_complete = None
+        self._register_confirmed_at = {}
         self._registers_past_bound = False
         self._registers_confirmed_at = None
         self._coverage_index = {}
@@ -596,8 +652,8 @@ class DecisionCache:
     def _take_settings(self, state: dict) -> None:
         """The garage's entry settings from a stored state, each through the
         validator its payload field goes through. See `clear`."""
-        if state.get("default_action") in ("allow", "deny"):
-            self.default_action = state["default_action"]
+        # A store written by an older build may still hold `default_action`:
+        # it is read past, never taken (it decides nothing any more).
         self.transient_available = transient_from_payload(state.get("transient_available"))
         self.lane = lane_from_payload(state.get("lane")) or dict(OPEN_LANE)
 
@@ -612,6 +668,7 @@ class DecisionCache:
         state = self._store.read()
         if not state:
             return False
+        self.restored = True
         self._take_settings(state)
         current = time.time() if now is None else now
         if state.get("registers_past_bound"):
@@ -638,7 +695,6 @@ class DecisionCache:
             )
             for r in state.get("rules") or []
         }
-        self.default_action = state.get("default_action")
         self.transient_available = transient_from_payload(state.get("transient_available"))
         self._refreshed_at = float(state["refreshed_at"])
         self.plans = list(state.get("plans") or [])
@@ -647,16 +703,24 @@ class DecisionCache:
         self.tax_sets = list(state.get("tax_sets") or [])
         self.entitlements = dict(state.get("entitlements") or {})
         self.entitlements_complete = state.get("entitlements_complete")
+        self._register_confirmed_at = _confirmed_from_state(
+            state, fallback=state["refreshed_at"]
+        )
         self.stays = dict(state.get("stays") or {})
         self.stays_cursor = state.get("stays_cursor")
         self.stays_refreshed_at = state.get("stays_refreshed_at")
         self.timezone = state.get("timezone")
+        self.lane_id = lane_id_from_payload(state.get("lane_id"))
         self.currency = state.get("currency")
         self.lane = lane_from_payload(state.get("lane")) or dict(OPEN_LANE)
         self.board = board_from_payload(state.get("board")) or {"prices": False, "messages": []}
         self.banned = banned_from_payload(state.get("banned"))
         self._reindex_coverage()
         self._reindex_stays()
+        # A register that went unconfirmed past its limit while the process
+        # was down is not held now either.
+        if self._drop_unconfirmed_registers(current):
+            self._persist()
         return True
 
     def clear(self, *, now: float | None = None) -> None:
@@ -672,9 +736,9 @@ class DecisionCache:
         them -- whichever comes first.
 
         THE GARAGE'S ENTRY SETTINGS ARE KEPT: whether it takes transients
-        (`transient_available`), its default for a car with no rule, and this
-        lane's closing. None of them names a car or a person, so the bound that
-        exists for personal data does not reach them -- and the entry is
+        (`transient_available`) and this lane's closing. None of them names a
+        car or a person, so the bound that exists for personal data does not
+        reach them -- and the entry is
         decided on them. Wiped with the rest, a garage that takes transients
         would start sending every car to a person a day into an outage, which
         is the one thing it must not do, and a lane closed
@@ -708,6 +772,7 @@ class DecisionCache:
         else:
             self.entitlements = {}
             self.entitlements_complete = None
+            self._register_confirmed_at = {}
             self._registers_past_bound = False
             self._registers_confirmed_at = None
         with self._stays_lock:
@@ -717,6 +782,7 @@ class DecisionCache:
         self.stays_refreshed_at = None
         if not keep_registers:
             self.timezone = None
+            self.lane_id = None
         self.currency = None
         self.board = {"prices": False, "messages": []}
         self.banned = []
@@ -742,6 +808,10 @@ class DecisionCache:
         register covered is turned away at a lane closed `full` until the
         platform answers again."""
         current = time.time() if now is None else now
+        if self._drop_unconfirmed_registers(current):
+            # A module's register unconfirmed past its limit, while the rest
+            # of the cache is renewed: it goes alone, from memory and disk.
+            self._persist()
         if self._registers_past_ceiling(current):
             # THE CEILING on a pass-only garage's kept registers: past it they
             # go too, and a car whose pass cannot be confirmed goes to a person.
@@ -757,7 +827,8 @@ class DecisionCache:
     def load_payload(self, payload: dict, *, now: float | None = None) -> None:
         """Everything `GET /lane/rules` carries, in one replacement.
 
-        The plate rules and the default action as `load` takes them; the plans,
+        The plate rules as `load` takes them (a `default_action` the platform
+        may still send is ignored: it decides nothing); the plans,
         the tax sets and the space class whole; the entitlements per module by the rule
         above (`register` present -> replaced, absent -> kept); and the open
         stays as a full set with their cursor, replacing whatever the deltas
@@ -770,24 +841,35 @@ class DecisionCache:
             # is held -- a module it could not read is not kept from before.
             self.entitlements = {}
             self.entitlements_complete = None
+            self._register_confirmed_at = {}
             self._registers_past_bound = False
             self._registers_confirmed_at = None
         rules = [
             Rule(plate=r["plate"], allow=bool(r.get("allow", False)), rate_plan=r.get("rate_plan"))
             for r in payload.get("plate_rules", [])
         ]
-        self.load(rules, default_action=payload.get("default_action"), now=now)
+        self.load(rules, now=now)
         self.transient_available = transient_from_payload(payload.get("transient_available"))
         self.plans = list(payload.get("rate_plans") or [])
         self.space_class = payload.get("space_class")
         self.spaces = spaces_from_payload(payload.get("spaces"))
         self.tax_sets = list(payload.get("tax_sets") or [])
         self.timezone = payload.get("timezone")
+        self.lane_id = lane_id_from_payload(payload.get("lane_id"))
         self.currency = payload.get("currency")
         facts = payload.get("entitlements") or {}
         for module, fact in facts.items():
             if isinstance(fact, dict) and "register" in fact:
                 self.entitlements[module] = fact
+                # CONFIRMED NOW: the one moment a module's time is renewed.
+                self._register_confirmed_at[module] = self._refreshed_at
+        for module in list(self.entitlements):
+            if module not in facts or not_linked(facts[module]):
+                # NOT LINKED, OR NOT CARRIED AT ALL: an empty register at once.
+                # Not an outage -- an outage says so (`unavailable`) and keeps
+                # what is held, inside the limit below.
+                self._drop_register(module)
+        self._drop_unconfirmed_registers(self._refreshed_at)
         self.entitlements_complete = facts.get("complete")
         # Replaced whole, as the plans are: a platform older than the list
         # sends none, and none is an empty list.
@@ -798,6 +880,44 @@ class DecisionCache:
         if "cursor" in stays:
             self.replace_stays(stays.get("open") or [], stays["cursor"], now=now)
         self._persist()
+
+    def register_limit_s(self) -> float:
+        """How long a module's register may go unconfirmed before it is
+        dropped: the age the code already bounds registers by. At a pass-only
+        garage that is the longer of the cache's bound and
+        `pass_registers_offline_s` -- the ceiling its registers already have
+        while the platform cannot be reached; at any other garage, the cache's
+        bound, `max_age_seconds`."""
+        if garage_admits(self) == ADMITS_PASSES_ONLY:
+            return max(self._max_age, self._registers_offline_max)
+        return self._max_age
+
+    def _drop_register(self, module: str) -> None:
+        self.entitlements.pop(module, None)
+        self._register_confirmed_at.pop(module, None)
+
+    def _drop_unconfirmed_registers(self, now: float | None) -> bool:
+        """Drop, from memory, each register that has gone unconfirmed past
+        `register_limit_s`; the caller writes the store. A register with no
+        time of its own counts from the cache's last refresh, and one with
+        neither is left to the bounds that already hold it (`clear`, the
+        ceiling). True if any was dropped."""
+        if now is None or not self.entitlements:
+            return False
+        limit = self.register_limit_s()
+        dropped = []
+        for module in list(self.entitlements):
+            confirmed = self._register_confirmed_at.get(module, self._refreshed_at)
+            if confirmed is not None and now - confirmed > limit:
+                self._drop_register(module)
+                dropped.append(module)
+        if dropped:
+            log.warning(
+                "the register of %s went unconfirmed for longer than %gs and is no longer held",
+                ", ".join(sorted(dropped)), limit,
+            )
+            self._reindex_coverage()
+        return bool(dropped)
 
     def _take_lane(self, answer: dict) -> bool:
         """This lane's closing and board, from either read, when the answer
@@ -943,6 +1063,8 @@ class DecisionCache:
         return len(self._rules)
 
 
+
+
 def closed_to(cache: DecisionCache, direction: str | None) -> str | None:
     """How this lane is closed, as it ACTS on it: `full`, `everyone`, or None
     when it is open. `full` is an entry reason; anywhere else, and for a reason
@@ -962,8 +1084,16 @@ def decide(
     now: float | None = None,
     direction: str | None = None,
     day_at: float | None = None,
+    pictured: bool | None = None,
 ) -> Decision:
     """Turn an identification into a decision, or into an honest refusal.
+
+    `pictured`: whether the lane holds a picture of this car (the arming read's
+    frames). `False`, for a car whose plate was also not read at the lane's
+    confidence, takes away the opening a garage that takes daily parkers gives
+    every car no rule and no closing decided (`_decide_entry`): the decision
+    is `fallback` / `no_picture`. `None` -- a caller that does not say --
+    decides as before.
 
     The ordering here is the safety property. Presence is checked first, then
     whether a read was obtained at all, then confidence, and confidence before
@@ -1017,6 +1147,7 @@ def decide(
                 confidence_threshold=confidence_threshold,
                 stale=cache.is_stale(now=now),
                 day_at=day_at if day_at is not None else (time.time() if now is None else now),
+                pictured=pictured,
             )
 
     if identity.unavailable is not None:
@@ -1070,7 +1201,9 @@ def decide(
     if closed == CLOSED_FULL:
         # FULL: a car a pass or monthly register covers TODAY gets in as on any
         # day -- the same lookup, on the same local day, that the exit's
-        # covered decision makes -- and every other car does not. Only a car
+        # covered decision makes, but for a pass's exit terms (directions,
+        # stated lanes, days and times), which only the exit reads -- and
+        # every other car does not. Only a car
         # this lane has IDENTIFIED reaches here; one it could not identify fell
         # back above, to a person, as it does on any day.
         from .exit_pricing import local_day, register_cover
@@ -1094,40 +1227,25 @@ def decide(
 
     rule = cache.lookup(identity.plate)
     if rule is None:
-        if cache.default_action == "deny" and direction == "exit":
-            # THE GARAGE'S DEFAULT IS AN ENTRY RULE. "deny" says which strangers
-            # this garage lets IN; a car at an exit is already inside, and
-            # refusing it there refused every car -- pass holders and payers
-            # alike -- with nothing closed. The exit lets it out, and its own
-            # decision (`exit_pricing`) says covered, priced, or not priceable
-            # here, as for any other car.
+        # A CAR WITH NO RULE IS THE ORDINARY DAILY PARKER (2026-11-08). The
+        # garage's old `default_action` no longer decides this: a pass-only
+        # garage (`transient_available: false`) was decided by `_decide_entry`
+        # above and never reaches here at an entry. What reaches here is an
+        # exit -- the car is already inside, and its own decision
+        # (`exit_pricing`) says covered, priced, or not priceable here -- or an
+        # entry at a garage that has not said what it takes, which lets the
+        # car in as the default every garage had ("allow") always did.
+        if direction == "exit":
             return Decision(
                 outcome=Outcome.ALLOW,
-                reason="no rule for plate; an exit lets the car out (the garage default "
-                "deny applies at entry)",
-                identity=identity,
-            )
-        if cache.default_action == "allow":
-            # "Pass holders only" is no longer decided here: a garage that has
-            # said `transient_available: false` is decided by `_decide_entry`
-            # above, whatever its default -- this branch only ever saw it where
-            # the default was `allow`, and sent the uncovered car to a person.
-            return Decision(
-                outcome=Outcome.ALLOW,
-                reason="no rule for plate; garage default is allow",
-                identity=identity,
-            )
-        if cache.default_action == "deny":
-            return Decision(
-                outcome=Outcome.DENY,
-                reason="no rule for plate; garage default is deny",
+                reason="no rule for plate; an exit lets the car out",
                 identity=identity,
             )
         return Decision(
-            outcome=Outcome.FALLBACK,
-            reason="no rule for plate",
+            outcome=Outcome.ALLOW,
+            reason="no rule for plate; the garage has not said it is pass and monthly "
+            "only, so the car comes in as a daily parker",
             identity=identity,
-            fallback=Fallback.UNKNOWN_VEHICLE,
         )
 
     if not rule.allow:
@@ -1144,6 +1262,34 @@ def decide(
         identity=identity,
         rate_plan=rule.rate_plan,
     )
+
+
+def not_linked(fact) -> bool:
+    """Whether a module's entry in the rules payload says the garage is not
+    linked to it: the platform did not consult it, for that reason
+    (`{"consulted": false, "reason": "not linked: ..."}`). An entry that
+    says it could not be read (`unavailable`) is an outage, not this."""
+    return (
+        isinstance(fact, dict)
+        and fact.get("consulted") is False
+        and "unavailable" not in fact
+        and str(fact.get("reason") or "").startswith("not linked")
+    )
+
+
+def _confirmed_from_state(state: dict, *, fallback) -> dict[str, float]:
+    """When each stored register last arrived. A store written before the
+    time was kept counts each from `fallback` -- the refresh it was stored
+    with, the latest it can have been confirmed."""
+    kept = state.get("register_confirmed_at")
+    confirmed: dict[str, float] = {}
+    for module in state.get("entitlements") or {}:
+        value = kept.get(module) if isinstance(kept, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            confirmed[module] = float(value)
+        elif isinstance(fallback, (int, float)) and not isinstance(fallback, bool):
+            confirmed[module] = float(fallback)
+    return confirmed
 
 
 def registers_held(cache: DecisionCache) -> bool:
@@ -1185,9 +1331,22 @@ def _decide_entry(
     confidence_threshold: float,
     stale: bool,
     day_at: float,
+    pictured: bool | None = None,
 ) -> Decision:
     """The entry at a garage that has said what it takes. Presence and a
     closing to everyone were decided before this, as for every lane.
+
+    NO RECORD, NO OPENING (2026-11-09): a car is known
+    by the combination -- its pictures, colour, shape and plate -- and the
+    gate opens by itself only when a record of the car exists. A plate read
+    at the lane's confidence is part of the record (not yet decided): a car read
+    clearly with no picture is not
+    held and follows the ordinary rules. With NO record at all (`pictured`
+    False: the camera handed the lane nothing, AND no plate read at the
+    lane's confidence), the gate stays shut and a person decides
+    (`Fallback.NO_PICTURE`). "Pictured" is what the lane knows when it
+    decides: a frame that is not empty. Keeping that picture happens after,
+    with the stay.
 
     THE OWNER'S DENY COMES FIRST (2026-10-30) and was asked by `decide`
     before this: a plate the owner denied -- read at the lane's confidence or
@@ -1208,7 +1367,9 @@ def _decide_entry(
       1. full (`closed: full`): a car a register covers today gets in; every
          other car does not -- a person's word is the way past it;
       2. an owner's rule: deny keeps the gate shut, allow opens with its plan;
-      3. every other car opens. What was seen goes in the reason, and the stay
+      3. a car the lane holds no record of -- no picture and no plate read
+         at its confidence: a person (`no_picture`);
+      4. every other car opens. What was seen goes in the reason, and the stay
          the car gets carries it (`LaneController._stay_identity`).
 
     A MONTHLY / PASS-ONLY GARAGE (1, 4 and 6 are the refusals a registration
@@ -1289,10 +1450,24 @@ def _decide_entry(
         )
     if rule is not None:
         return _by_rule(rule, identity)
+    if pictured is False and read is None:
+        # NO RECORD AT ALL -- no picture, and no plate read at the lane's
+        # confidence: a person decides. Never a refusal a QR may open or a
+        # display code may complete.
+        return Decision(
+            outcome=Outcome.FALLBACK,
+            reason="garage takes transients; the camera handed the lane no picture of the "
+            "car, so a person decides: " + _seen(identity, confidence_threshold, stale=stale),
+            identity=identity,
+            fallback=Fallback.NO_PICTURE,
+        )
     return Decision(
         outcome=Outcome.ALLOW,
         reason="garage takes transients; "
-        + _seen(identity, confidence_threshold, stale=stale),
+        + _seen(identity, confidence_threshold, stale=stale)
+        # A plate read clearly is a record of the car; the reason says the
+        # picture is missing, so the stay can be found.
+        + ("; no picture of the car" if pictured is False else ""),
         identity=identity,
     )
 

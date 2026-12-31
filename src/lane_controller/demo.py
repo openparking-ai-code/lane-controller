@@ -131,7 +131,7 @@ def main(argv=None) -> int:
     # 0016: the payload carries the garage's plans whole, not an hourly figure.
     plans = rules.get("rate_plans") or []
     print(
-        f"\n  rules synced: default={rules['default_action']}, "
+        f"\n  rules synced: takes daily parkers={rules.get('transient_available')}, "
         f"{len(plans)} rate plan(s) in {rules['currency']}"
         + (f", in force: {plans[-1].get('plan_version')}" if plans else "")
         + f", {len((rules.get('stays') or {}).get('open') or [])} open stay(s)"

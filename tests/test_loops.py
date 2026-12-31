@@ -17,6 +17,7 @@ import json
 
 import pytest
 
+from exit_world import REGISTER_KEY
 from fake_platform import FakePlatform
 from lane_controller import (
     CameraConfig,
@@ -60,13 +61,15 @@ def build(
     identities=None,
     second_loop_occupied: bool = True,
     window: float = WINDOW,
-    default_action: str | None = "allow",
+    transient: bool | None = None,
+    register: bool = False,
     rules=(),
     rules_max_age: float | None = None,
     loops_impl: ClosingLoops | None = None,
     exits=None,
     clock=None,
     closed: str | None = None,
+    images=None,
 ):
     """A whole lane with the geometry named, and nothing about it implied.
 
@@ -91,7 +94,12 @@ def build(
     cache = (
         DecisionCache() if rules_max_age is None else DecisionCache(max_age_seconds=rules_max_age)
     )
-    cache.load(list(rules), default_action=default_action)
+    cache.load(list(rules))
+    cache.transient_available = transient
+    if register:
+        # A pass register held, naming no car this matrix plants.
+        cache.entitlements[REGISTER_KEY] = {"consulted": True, "register": []}
+        cache._reindex_coverage()
     if closed is not None:
         cache.apply_lane({"lane": {"state": "closed", "reason": closed,
                                    "message": "Closed tonight.", "closed_at": None}})
@@ -105,7 +113,7 @@ def build(
     controller = LaneController(
         config,
         loop=SimulatedLoopInput(arrivals=1),
-        camera=CannedCameraFeed(),
+        camera=CannedCameraFeed(images=images),
         vend=vend,
         identifier=StubVehicleIdentifier(
             identities or [VehicleIdentity(plate="SIM-0001", confidence=0.97, presence=True)]
@@ -563,9 +571,10 @@ PLATE_LEAK_CASES = [
     "engine_unreachable",
     "engine_unreachable_free_text",
     "stale_rules",
-    "default_allow",
-    "default_deny",
-    "unknown_vehicle",
+    "no_picture",
+    "no_rule",
+    "pass_only_no_register",
+    "pass_only_not_covered",
     "allowed_by_rule",
     "denied_by_rule",
     "lane_closed",
@@ -590,7 +599,10 @@ def test_every_fallback_branch_is_in_that_list():
     was typed out cannot notice one. This fails when a code is added and the
     case is not.
     """
-    missing = {code.value for code in Fallback} - set(PLATE_LEAK_CASES)
+    # `unknown_vehicle` is no longer decided anywhere (2026-11-08): no branch
+    # composes its reason, so there is nothing to plant a plate in.
+    retired = {Fallback.UNKNOWN_VEHICLE.value}
+    missing = {code.value for code in Fallback} - set(PLATE_LEAK_CASES) - retired
     assert not missing, f"fallback code(s) with no plate-leak case: {sorted(missing)}"
 
 
@@ -646,9 +658,13 @@ def test_no_log_event_carries_plate_text(case):
             ]
         ),
         "stale_rules": dict(rules_max_age=0.0),
-        "default_allow": dict(default_action="allow"),
-        "default_deny": dict(default_action="deny"),
-        "unknown_vehicle": dict(default_action=None),
+        # A garage that takes transients, and a camera that handed the lane no
+        # picture: a person is asked, and the plate that WAS read is in neither
+        # the decision nor the request.
+        "no_picture": dict(transient=True, images=[b""]),
+        "no_rule": dict(),
+        "pass_only_no_register": dict(transient=False),
+        "pass_only_not_covered": dict(transient=False, register=True),
         "allowed_by_rule": dict(rules=[allow_rule]),
         "denied_by_rule": dict(rules=[deny_rule]),
         # A LANE THE OWNER CLOSED: to everyone, full with no register naming
@@ -692,7 +708,7 @@ def test_the_descriptor_rides_the_session_open_and_never_the_log():
         plate=PLATE_IN_THE_LOG, confidence=0.97, presence=True, descriptor=DESCRIPTOR_IN_THE_LOG
     )
     controller, vend, _ = build(
-        identities=[seen], crossings=[(ClosingSequence.FORWARD, 3.0)], default_action="allow"
+        identities=[seen], crossings=[(ClosingSequence.FORWARD, 3.0)]
     )
     controller.run_once()
     assert vend.vend_count == 1
@@ -715,7 +731,6 @@ def test_the_descriptor_rides_the_session_open_and_never_the_log():
     controller, _, _ = build(
         identities=[VehicleIdentity(plate=PLATE_IN_THE_LOG, confidence=0.97, presence=True)],
         crossings=[(ClosingSequence.FORWARD, 3.0)],
-        default_action="allow",
     )
     controller.run_once()
     assert "descriptor" not in detail(controller, SESSION_OPEN)
@@ -732,7 +747,6 @@ def test_the_exit_reads_descriptor_rides_the_session_close_and_never_the_log():
         direction="exit",
         identities=[seen],
         crossings=[(ClosingSequence.FORWARD, 3.0)],
-        default_action="allow",
     )
     controller.run_once()
     assert vend.vend_count == 1
@@ -753,7 +767,6 @@ def test_the_exit_reads_descriptor_rides_the_session_close_and_never_the_log():
         direction="exit",
         identities=[VehicleIdentity(plate=PLATE_IN_THE_LOG, confidence=0.97, presence=True)],
         crossings=[(ClosingSequence.FORWARD, 3.0)],
-        default_action="allow",
     )
     controller.run_once()
     assert "descriptor" not in detail(controller, SESSION_CLOSE)

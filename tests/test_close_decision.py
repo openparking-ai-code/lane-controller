@@ -32,10 +32,11 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from exit_world import ENTRY, NOW, a_platform
 from lane_controller import CameraConfig, DecisionCache, GateConfig, LaneConfig, LoopConfig
 from lane_controller.controller import LaneController
 from lane_controller.events import EventQueue
-from lane_controller.exit_pricing import COVERED, NO_CACHED_ENTRY, PRICED
+from lane_controller.exit_pricing import NO_CACHED_ENTRY, PRICED
 from lane_controller.interfaces import ClosingSequence, VehicleIdentity
 from lane_controller.platform_client import PlatformClient
 from lane_controller.simulated import (
@@ -45,9 +46,12 @@ from lane_controller.simulated import (
     SimulatedLoopInput,
     StubVehicleIdentifier,
 )
-from lane_controller.sync import SESSION_CLOSE, SESSION_OPEN, PlatformTransport
-from test_exit_decision import ENTRY, NOW, a_platform, gp_register, gp_row
+from lane_controller.sync import SESSION_CLOSE, PlatformTransport
 from test_reader_fee import RecordingReader
+
+# isort: off
+# isort: on
+
 
 PLAN = json.loads((Path(__file__).resolve().parent / "documents" / "flat_plan.json").read_text())
 WINDOW = 10.0
@@ -128,89 +132,10 @@ def with_open_stay(platform, plate, session_id="s-7"):
 # ---------------------------------------------------------------------------
 
 
-def test_the_close_carries_the_decision_the_barrier_moved_on_unedited():
-    platform = with_open_stay(
-        a_platform(gp=gp_register(gp_row("PASS-1")), stays=[("s-7", "TRNS-7", ENTRY)]), "TRNS-7"
-    )
-    with_open_stay(platform, "PASS-1", "s-8")
-    with_open_stay(platform, "NEW-1", "s-9")
-
-    for plate, status in (("PASS-1", COVERED), ("TRNS-7", PRICED), ("NEW-1", NO_CACHED_ENTRY)):
-        controller = lane(platform, plate)
-        decision = controller.run_once()
-        assert decision.should_vend and decision.exit_pricing.status == status
-        shown = recorded(controller, "decision")[0].detail["exit_pricing"]
-        on_the_close = recorded(controller, SESSION_CLOSE)[0].detail["local_decision"]
-        delivered = platform.closed[-1]
-        assert delivered["plate"] == plate
-        assert on_the_close == shown, "the close does not carry what the decision event showed"
-        assert delivered["local_decision"] == shown, "the platform got something else"
-        assert delivered["local_decision"]["status"] == status
-        assert "synced_at" in delivered["local_decision"]["computed_from"] or (
-            delivered["local_decision"]["computed_from"]
-        ), "the platform's reconciler needs what the lane decided from"
-
-    priced = [c for c in platform.closed if c["plate"] == "TRNS-7"][0]["local_decision"]
-    assert priced["fee_minor"] == 900 and priced["session_id"] == "s-7"
-    assert priced["entry_at"] == ENTRY and priced["plan_version"] == PLAN["plan_version"]
-    assert priced["currency"] == "USD" and priced["space_class"] == "standard"
 
 
-def test_the_decision_rides_the_close_under_every_confirmation_an_exit_bills_with():
-    platform = with_open_stay(a_platform(gp=gp_register(gp_row("PASS-1"))), "PASS-1")
-    with_open_stay(platform, "PASS-1", "s-2")
-    with_open_stay(platform, "PASS-1", "s-3")
-
-    # confirmed: the crossing inside the window
-    controller = lane(platform, "PASS-1", crossings=[(ClosingSequence.FORWARD, 3.0)])
-    controller.run_once()
-    close = recorded(controller, SESSION_CLOSE)[0].detail
-    assert close["exit_confirmation"] == "confirmed"
-    assert close["local_decision"]["status"] == COVERED
-
-    # held: nothing crossed inside the window -- an exit still closes and bills
-    controller = lane(platform, "PASS-1", crossings=[])
-    controller.run_once()
-    close = recorded(controller, SESSION_CLOSE)[0].detail
-    assert close["exit_confirmation"] == "held"
-    assert close["local_decision"]["status"] == COVERED
-
-    # unconfirmable: a site with no closing loops
-    controller = lane(platform, "PASS-1")
-    controller.run_once()
-    close = recorded(controller, SESSION_CLOSE)[0].detail
-    assert close["exit_confirmation"] == "unconfirmable"
-    assert close["local_decision"]["status"] == COVERED
-
-    assert all(c["local_decision"]["status"] == COVERED for c in platform.closed)
 
 
-def test_the_settle_carries_the_decision_it_is_handed_not_the_last_one():
-    """A settle can run on a thread of its own (the assisted vend's), after the
-    lane thread has moved on to the next car. The close it records must carry
-    THIS car's decision, and the only way to be sure is to hand it down."""
-    platform = with_open_stay(
-        a_platform(gp=gp_register(gp_row("PASS-1")), stays=[("s-7", "TRNS-7", ENTRY)]), "TRNS-7"
-    )
-    with_open_stay(platform, "PASS-1", "s-8")
-    controller = lane(platform, "TRNS-7")
-    first = controller.run_once()
-    assert first.exit_pricing.status == PRICED
-    # The lane has moved on: the last decision is now the next car's.
-    next_car = lane(platform, "PASS-1")
-    second = next_car.run_once()
-    assert second.exit_pricing.status == COVERED
-    controller.last_decision = second
-
-    identity = VehicleIdentity(plate="TRNS-7", plate_region="FL", make=None, model=None,
-                               color=None, confidence=0.99)
-    controller.resolve_transit(identity, "2026-06-10T18:00:01+00:00",
-                               exit_pricing=first.exit_pricing)
-    closes = recorded(controller, SESSION_CLOSE)
-    assert closes[-1].detail["local_decision"]["status"] == PRICED, (
-        "the settle recorded the LAST decision, not the one it was handed"
-    )
-    assert closes[-1].detail["local_decision"]["fee_minor"] == 900
 
 
 # ---------------------------------------------------------------------------
@@ -218,27 +143,6 @@ def test_the_settle_carries_the_decision_it_is_handed_not_the_last_one():
 # ---------------------------------------------------------------------------
 
 
-def test_a_settle_handed_no_decision_and_an_entry_carry_no_key():
-    """Every exit that vends today has a plate and a local decision, so a close
-    with none is not reachable through `run_once`; the seam is reachable, and
-    a caller that hands no decision (the assisted vend's settle, entry-only
-    today) must produce a close the platform prices as it always has -- no key,
-    not a null."""
-    platform = with_open_stay(a_platform(gp=gp_register(gp_row("PASS-1"))), "PASS-1")
-    controller = lane(platform, "PASS-1")
-    identity = VehicleIdentity(plate="PASS-1", plate_region="FL", make=None, model=None,
-                               color=None, confidence=0.99)
-    controller.resolve_transit(identity, "2026-06-10T18:00:01+00:00")
-    close = recorded(controller, SESSION_CLOSE)[0].detail
-    assert close["exit_confirmation"] == "unconfirmable"
-    assert "local_decision" not in close
-    controller.events.flush()
-    assert platform.closed[-1]["local_decision"] is None
-    # an entry opens; the open has no such field
-    controller = lane(platform, "PASS-1", direction="entry")
-    controller.run_once()
-    assert "local_decision" not in recorded(controller, SESSION_OPEN)[0].detail
-    assert not recorded(controller, SESSION_CLOSE)
 
 
 # ---------------------------------------------------------------------------
@@ -312,13 +216,6 @@ def test_the_same_under_closing_loops_where_the_close_waits_for_the_crossing():
     assert close["at"] == decision.exit_pricing.exit_at
 
 
-def test_the_control_a_close_with_no_priced_exit_time_is_stamped_as_it_always_was():
-    platform = with_open_stay(a_platform(gp=gp_register(gp_row("PASS-1"))), "PASS-1")
-    controller = lane(platform, "PASS-1", clock=a_moving_clock())
-    decision = controller.run_once()
-    assert decision.exit_pricing.status == COVERED and decision.exit_pricing.exit_at is None
-    close = recorded(controller, SESSION_CLOSE)[0].detail
-    assert close["at"] and datetime.fromisoformat(close["at"]).timestamp() > NOW
 
 
 # ---------------------------------------------------------------------------

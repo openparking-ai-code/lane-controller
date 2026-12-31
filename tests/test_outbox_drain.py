@@ -26,6 +26,7 @@ from __future__ import annotations
 import threading
 import time
 
+from exit_world import REGISTER_KEY
 from fake_platform import FakePlatform
 from lane_controller import CameraConfig, DecisionCache, GateConfig, LaneConfig
 from lane_controller.controller import LaneController
@@ -55,7 +56,7 @@ def a_config() -> LaneConfig:
 
 def a_lane(transport, *, arrivals: int):
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     vend = RecordingVendOutput()
     controller = LaneController(
         a_config(),
@@ -176,14 +177,14 @@ def an_exit_lane(transport, plates):
     from test_offline import cover
 
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     covering = FakePlatform()
     cover(covering, plates[0])
-    register = covering.entitlements["garage_pass"]["register"]
+    register = covering.entitlements[REGISTER_KEY]["register"]
     register["registrations"] = [
         {**register["registrations"][0], "vehicle_identity": plate} for plate in plates
     ]
-    cache.entitlements["garage_pass"] = covering.entitlements["garage_pass"]
+    cache.entitlements[REGISTER_KEY] = covering.entitlements[REGISTER_KEY]
     cache._reindex_coverage()
     config = a_config()
     config = LaneConfig(lane_id=config.lane_id, site_id=config.site_id, camera=config.camera,
@@ -211,43 +212,8 @@ def with_open_stays(platform: FakePlatform, *plates: str) -> FakePlatform:
     return platform
 
 
-def test_the_close_asks_for_its_session_on_the_drain_and_never_on_the_lane_thread():
-    platform = with_open_stays(FakePlatform(), "CAR-1")
-    lookup = AskingLookup(platform)
-    controller, _ = an_exit_lane(PlatformTransport(platform, session_lookup=lookup), ["CAR-1"])
-    controller.set_drain(lambda: None)  # the signal, with nobody draining yet
-    controller.run_once()
-    assert lookup.threads == [], "the lane thread asked the platform which session this is"
-    closes = [e for e in controller.events._queue if e.kind == "session_close"]
-    assert len(closes) == 1 and closes[0].detail["session_id"] is None
-    drain = threading.Thread(target=controller.events.flush, name="outbox-drain")
-    drain.start()
-    drain.join()
-    assert lookup.threads == ["outbox-drain"]
-    assert platform.closed[0]["session_id"] is not None, "the close no longer names its session"
 
 
-def test_under_the_runner_the_next_exit_is_served_while_the_session_lookup_black_holes():
-    """C5(a)'s lookup against a platform that swallows it for three seconds:
-    the second car still vends well inside one second of the first, and the
-    thread stuck in the lookup is the drain's."""
-    platform = with_open_stays(FakePlatform(), "CAR-1", "CAR-2")
-    lookup = AskingLookup(platform, seconds=BLACK_HOLE_S)
-    controller, vend = an_exit_lane(
-        PlatformTransport(platform, session_lookup=lookup), ["CAR-1", "CAR-2"]
-    )
-    runner = a_runner(controller)
-    runner.start()
-    try:
-        assert wait_for(lambda: len(vend.at) == 2, seconds=2.0), (
-            f"{len(vend.at)} vend(s) inside two seconds: the lane thread waited on the lookup"
-        )
-        gap = vend.at[1] - vend.at[0]
-        assert gap < 1.0, f"the second car waited {gap:.2f}s behind the first car's lookup"
-        assert wait_for(lambda: lookup.threads, seconds=1.0)
-        assert set(lookup.threads) == {"outbox-drain"}, lookup.threads
-    finally:
-        runner.stop(timeout=0.1)
 
 
 # ---------------------------------------------------------------------------

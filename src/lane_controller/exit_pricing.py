@@ -1,22 +1,24 @@
 """The exit's local decision: covered from the cache, or priced on the box.
 
-HIS REQUIREMENT, 2026-09-21: "we must identify the car and display the fee in
-about a second. if no fee (garage pass, monthly) open the gate in about a
-second." Until this existed the exit vended and the platform priced the stay
-afterwards, from the close: the fee was computed after the car had gone, and
-nothing on the lane could have shown it. Now the lane answers, from what it
+THE REQUIREMENT (2026-09-21): identify the car and show the fee in about a
+second; when no fee is due, open the gate in about a second. Until this
+existed the exit vended and the platform priced the stay afterwards, from
+the close: the fee was computed after the car had gone, and nothing on the
+lane could have shown it. Now the lane answers, from what it
 already holds, before the barrier moves -- and NOTHING ON THIS PATH OPENS A
 SOCKET TO THE PLATFORM. The cache is memory; the engine is in-process. The
-one socket an exit read opens is to Vehicle ID on loopback, and
-`tests/test_exit_decision.py` counts every connection the barrier's path makes
-to prove that sentence rather than state it.
+one socket an exit read opens is to Vehicle ID on loopback, and our test
+suite counts every connection the barrier's path makes to prove that sentence
+rather than state it.
 
 THREE ANSWERS, AND THE THIRD IS PRODUCT-VISIBLE:
 
-  covered            a register row names this identity at this garage, on a
-                     pass or agreement that stands TODAY, by the garage's own
-                     local day. No fee. Which module and which row said so is
-                     on the record.
+  covered            the attached coverage check (`exit_cover`) finds a
+                     register row that covers this identity at this garage
+                     today, by the garage's own local day, on the cover's own
+                     terms at an exit. No fee. Which module and which row
+                     said so is on the record. With no coverage check
+                     attached, no car is covered here.
   priced             no register covers it, and the garage's OPEN STAYS hold
                      an entry for it: `rate_engine.contract.run_quote` prices
                      the stay from the cached plans -- the same one function
@@ -41,9 +43,8 @@ THREE ANSWERS, AND THE THIRD IS PRODUCT-VISIBLE:
 still catches it) and `engine_invalid` (400: a request this lane built wrong,
 which is a bug and is said as one).
 
-THE CLOCK IS THE GARAGE'S. Both register verbs are written to be read with
-the reader's own day (garage-pass G27, monthly-billing G48: "the reader
-compares the days with its own"), and the lane's day is the garage's local
+THE CLOCK IS THE GARAGE'S. The registers are written to be read with the
+reader's own day, and the lane's day is the garage's local
 day from the timezone the payload names -- never UTC's, which is a different
 day for six hours out of every twenty-four.
 
@@ -82,6 +83,7 @@ with what the modules would have said.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -90,12 +92,17 @@ from rate_engine.contract import run_quote, run_tax
 
 from .decision import DecisionCache
 
+log = logging.getLogger(__name__)
+
 COVERED = "covered"
 PRICED = "priced"
 NO_CACHED_ENTRY = "no_cached_entry"
 ENGINE_REFUSED = "engine_refused"
 ENGINE_INVALID = "engine_invalid"
 STALE_FACTS = "stale_facts"
+#: The answer for a car whose stay goes on a card on file. Given only by a build
+#: with that optional part; never in a build without it.
+CARD_ON_FILE = "card_on_file"
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +143,8 @@ class ExitPricing:
     #: More than one open stay under this identity: the newest entry was
     #: priced and the count is said.
     ambiguous_stays: int = 0
+    look_refused: tuple[dict, ...] = ()
+    look_unchecked: bool = False
 
     def to_detail(self) -> dict:
         detail = {
@@ -144,7 +153,7 @@ class ExitPricing:
             "matched": list(self.matched),
             "computed_from": self.computed_from,
         }
-        if self.status in (PRICED, ENGINE_REFUSED, ENGINE_INVALID):
+        if self.status in (PRICED, CARD_ON_FILE, ENGINE_REFUSED, ENGINE_INVALID):
             detail.update(
                 entry_at=self.entry_at,
                 exit_at=self.exit_at,
@@ -152,7 +161,7 @@ class ExitPricing:
                 space_class=self.space_class,
                 occupancy_at_entry_bp=self.occupancy_at_entry_bp,
             )
-        if self.status == PRICED:
+        if self.status in (PRICED, CARD_ON_FILE):
             detail.update(
                 fee_minor=self.fee_minor,
                 currency=self.currency,
@@ -161,6 +170,10 @@ class ExitPricing:
                 subtotal_minor=self.subtotal_minor,
                 tax_sets_held=self.tax_sets_held,
             )
+        if self.look_refused:
+            detail["look_refused"] = list(self.look_refused)
+        if self.look_unchecked:
+            detail["look_unchecked"] = True
         if self.refusal is not None:
             detail["refusal"] = self.refusal
         if self.ambiguous_stays:
@@ -181,108 +194,56 @@ def local_day(now: float, timezone: str | None) -> tuple[date, str]:
     return datetime.fromtimestamp(now, UTC).date(), "UTC (the garage's zone was not usable)"
 
 
-def _day(text: str | None) -> date | None:
-    return date.fromisoformat(text) if text else None
+def local_clock(now: float, timezone: str | None) -> datetime | None:
+    """The instant `now` on the garage's wall clock, or None when the zone the
+    payload named is missing or cannot be read on this box. NEVER UTC'S CLOCK
+    IN ITS PLACE: a pass's hours read on the wrong clock are wrong by hours at
+    every edge (`pass_hours_cover`), where a day on the wrong clock is wrong
+    for some hours of the night (`local_day`)."""
+    if timezone:
+        try:
+            return datetime.fromtimestamp(now, ZoneInfo(timezone))
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+    return None
 
 
-def row_covers(module: str, row: dict, head: dict, day: date) -> bool:
-    """Whether one register row, on the pass or agreement it names, covers
-    the identity on `day` -- by the modules' own published semantics, read
-    with the lane's day as both verbs ask.
-
-    garage-pass (G27): the registration's `effective_day` has come and its
-    `end_day` has not; the pass is stored `active`, readable, and `day` is
-    inside `valid_from`..`valid_to` (both optional, both inclusive).
-    monthly-billing (G48): the agreement's latest version is `active`, or
-    `cancelled` with a cancellation day still ahead -- the paid period runs
-    to its end. A row whose head the register did not list (an id the store
-    holds no version of, `agreements_not_found`) covers nothing. AND THE DAYS
-    THE MODULE DECIDES COVERAGE BY, when the register carries them (G63, see
-    `monthly_days_cover`): before the start day, inside a pause, blocked by
-    the owner, or from the first day unpaid past grace, the row covers
-    nothing. A register that does not carry them is read as it always was.
-    """
-    if not head:
-        return False
-    if module == "garage_pass":
-        if head.get("state") != "active" or head.get("unreadable") is not None:
-            return False
-        effective, end = _day(row.get("effective_day")), _day(row.get("end_day"))
-        if effective is None or day < effective or (end is not None and day >= end):
-            return False
-        valid_from, valid_to = _day(head.get("valid_from")), _day(head.get("valid_to"))
-        if valid_from is not None and day < valid_from:
-            return False
-        if valid_to is not None and day > valid_to:
-            return False
-        return True
-    if module == "monthly_billing":
-        status = head.get("status")
-        if status == "active":
-            return monthly_days_cover(head, day)
-        if status == "cancelled":
-            until = _day(head.get("cancelled_effective_day"))
-            return until is not None and day < until and monthly_days_cover(head, day)
-        return False
-    return False
-
-
-def monthly_days_cover(head: dict, day: date) -> bool:
-    """Whether an agreement's own days leave `day` covered, from the facts
-    monthly-billing's garage register carries beside the status (G63): the
-    latest version's `start_day`, its `pauses` (half-open: `from_day` is
-    paused, `until_day` is not), the owner's `blocked`, and `not_covered_from`
-    -- the first day the payer's earliest unpaid invoice is past grace.
-
-    The register said "active" for a monthly parker who had not paid, who had
-    paused, whose agreement had not started or whom the owner had blocked --
-    and the module itself answers NOT COVERED to each -- so all of them left
-    free. These are DATES, compared with the lane's day; nothing of the
-    module's rules is copied here, and no amount or invoice travels.
-
-    EACH FACT ONLY WHEN IT IS THERE: a register older than these fields reads
-    as it did, so a lane is never stricter than the register it was handed.
-    A fact that is there and cannot be read covers nothing, as a pass whose
-    terms the module cannot read covers nothing.
-    """
-    try:
-        start = _day(head.get("start_day"))
-        if start is not None and day < start:
-            return False
-        for pause in head.get("pauses") or []:
-            if _day(pause["from_day"]) <= day < _day(pause["until_day"]):
-                return False
-        blocked = head.get("blocked")
-        if blocked is not None and blocked is not False:
-            return False
-        unpaid = _day(head.get("not_covered_from"))
-        if unpaid is not None and day >= unpaid:
-            return False
-    except (KeyError, TypeError, ValueError):
-        return False
-    return True
 
 
 def register_cover(
-    identity_text: str, cache: DecisionCache, day: date
+    identity_text: str, cache: DecisionCache, day: date, *, same_look=None,
+    refused: list | None = None,
 ) -> tuple[list[str], list[dict]]:
-    """Which modules' registers cover this identity on `day`, and the rows
-    that do (pass or agreement id, never the identity text). ONE LOOKUP, and
-    it is the one both doors use: the exit's covered decision and the entry of
-    a lane closed `full`, which lets in exactly the cars this answers for."""
-    covered_by: list[str] = []
-    matched: list[dict] = []
-    for module, row, head in cache.register_rows_for(identity_text):
-        if row_covers(module, row, head, day):
-            if module not in covered_by:
-                covered_by.append(module)
-            matched.append(
-                {"module": module, "pass": row.get("pass"), "agreement": row.get("agreement")}
-            )
-    return covered_by, matched
+    """Which attached coverage check covers this identity on `day`, and the
+    rows that do (never the identity text). The lookup the ENTRIES use -- a
+    lane closed `full`, a garage that lets in covered cars only. With no
+    coverage check attached, no car is covered: `([], [])`. The look check is
+    the exit's alone (`exit_cover`): an entry is answered as before."""
+    return [], []
 
 
-def price_exit(identity_text: str, cache: DecisionCache, *, now: float) -> ExitPricing:
+def exit_cover(
+    identity_text: str, cache: DecisionCache, day: date, clock: datetime | None,
+    lane_id: str | None = None, pass_clock=None, *, same_look=None,
+    refused: list | None = None,
+) -> tuple[list[str], list[dict]]:
+    """`register_cover` at the EXIT, where a cover's own exit terms are read
+    too. With `same_look`, a row that carries a registered look covers only
+    when the look matches and an entry is inside; a row it stops goes into
+    `refused`. With no coverage check
+    attached, no car is covered: `([], [])`."""
+    return [], []
+
+
+def pass_garage_clock(cache: DecisionCache, now: float):
+    """The clock the attached coverage check reads its covers on at this
+    garage, for the exit. None with no coverage check attached."""
+    return None
+
+
+def price_exit(
+    identity_text: str, cache: DecisionCache, *, now: float, same_look=None
+) -> ExitPricing:
     """The exit's answer for one identity, from the cache alone.
 
     `identity_text` is the plate the camera read or the ticket the lane holds;
@@ -299,9 +260,21 @@ def price_exit(identity_text: str, cache: DecisionCache, *, now: float) -> ExitP
         "clock": clock,
     }
     if cache.is_stale(now=now):
-        return ExitPricing(status=STALE_FACTS, computed_from=computed_from)
+        # With the look check on, it cannot run on a stale copy: said, so a
+        # platform's "covered" for this car is never taken on the plate alone.
+        return ExitPricing(status=STALE_FACTS, computed_from=computed_from,
+                           look_unchecked=same_look is not None)
 
-    covered_by, matched = register_cover(identity_text, cache, day)
+    # A PASS'S EXIT TERMS: its days and times at this same `now` (the instant
+    # the stay is priced to), on the pass module's own clock for the garage
+    # (`pass_garage_clock`), its directions, and its stated lanes at this
+    # lane's platform id. The monthly rows keep the day above. With the look
+    # check on, a row whose registered look does not hold is set aside.
+    look_refused: list = []
+    covered_by, matched = exit_cover(
+        identity_text, cache, day, None, cache.lane_id, pass_garage_clock(cache, now),
+        same_look=same_look, refused=look_refused,
+    )
     if covered_by:
         return ExitPricing(
             status=COVERED, covered_by=tuple(covered_by), matched=tuple(matched),
@@ -310,13 +283,15 @@ def price_exit(identity_text: str, cache: DecisionCache, *, now: float) -> ExitP
 
     stays = cache.open_stays_for(identity_text)
     if not stays:
-        return ExitPricing(status=NO_CACHED_ENTRY, computed_from=computed_from)
+        return ExitPricing(status=NO_CACHED_ENTRY, computed_from=computed_from,
+                           look_refused=tuple(look_refused))
     # NO TAX SETS IS A STALE CACHE, never a stay taxed at zero: a garage
     # cannot be active without a set in force, so a copy holding none is a
     # copy that never received them (a platform older than 0023, or a cache
     # restored from before it).
     if not cache.tax_sets:
-        return ExitPricing(status=STALE_FACTS, computed_from=computed_from)
+        return ExitPricing(status=STALE_FACTS, computed_from=computed_from,
+                           look_refused=tuple(look_refused))
     # The newest entry, when the cache holds more than one under this
     # identity -- which the platform's own index forbids for one vehicle and
     # a ticket cannot share -- and the count is said rather than hidden.
@@ -330,6 +305,7 @@ def price_exit(identity_text: str, cache: DecisionCache, *, now: float) -> ExitP
         space_class=cache.space_class, computed_from=computed_from,
         ambiguous_stays=len(stays) if len(stays) > 1 else 0,
         occupancy_at_entry_bp=figure,
+        look_refused=tuple(look_refused),
     )
     status, body, tax = charge(cache, stay.get("entry_at"), exit_at, figure)
     if status != 200:

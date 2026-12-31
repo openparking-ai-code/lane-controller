@@ -120,7 +120,6 @@ def full_lane(identities=None, crossings=None, events=None, direction="entry"):
     )
     cache = DecisionCache()
     cache.load([])
-    cache.default_action = "allow"
     return LaneController(
         config,
         loop=SimulatedLoopInput(arrivals=1),
@@ -144,7 +143,6 @@ def bare_lane():
     )
     cache = DecisionCache()
     cache.load([])
-    cache.default_action = "allow"
     return LaneController(
         config,
         loop=SimulatedLoopInput(arrivals=1),
@@ -1700,7 +1698,7 @@ def test_the_codes_this_round_did_not_close_are_still_unmeasured_and_say_why():
     Four codes were candidates this round and none of them could be closed by a
     READ, each for a reason that is in the document beside it:
 
-      * `camera_feed_lost` and `lens_obstructed_or_dark` -- the engine publishes
+      * `lens_obstructed_or_dark` -- the engine publishes
         `camera_faults`, which is a COUNT SINCE START. A count is not a state: a
         camera that failed at 3am and was fixed at 4am reports the same number
         for ever. Deriving `active` from it would need a rate over a window, and
@@ -1718,10 +1716,16 @@ def test_the_codes_this_round_did_not_close_are_still_unmeasured_and_say_why():
     missed. The name suggested the other thing, so the document says which it
     is. See `LaneService._closing_loops_never_firing`.
 
+    `camera_feed_lost` has been taken off it too, and NOT by reading the
+    engine's count: the lane now reads its own cameras (`snapshot.py`), so it
+    knows whether each camera's last snapshot failed. That is `active` while
+    one did, and `unknown` otherwise -- never `ok`, because a camera that gave
+    the last car a picture has not been found working now. See
+    `LaneService._device_fault`.
+
     If one of these is closed, this test is what tells you to come and say so.
     """
     still_open = {
-        MalfunctionCode.CAMERA_FEED_LOST,
         MalfunctionCode.LENS_OBSTRUCTED_OR_DARK,
         MalfunctionCode.ARMING_LOOPS_DISAGREE,
     }

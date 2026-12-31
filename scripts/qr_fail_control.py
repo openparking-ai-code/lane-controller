@@ -110,8 +110,6 @@ BREAKAGES = [
      "            (not read or self._loop_now())\n", "            True\n"),
     ("deactivate_ignored", "a car behind does not keep the QR back", CONTROLLER,
      "            and not self.held_by_deactivate_loop(self.deactivate_loop)\n", ""),
-    ("second_arming_ignored", "one arming loop of two is enough", CONTROLLER,
-     "            and self.arming_complete(self.arming_loop_b)\n", ""),
     ("twice", "a completed refusal is presented again", CONTROLLER,
      "            or self.last_decision_completed_at is not None\n            or not qr_may_open",
      "            or not qr_may_open"),

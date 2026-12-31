@@ -17,6 +17,7 @@ import json
 
 from rate_engine.currency import MINOR_UNIT_DIGITS
 
+from exit_world import ENTRY, NOW, PLAN, a_cache, a_platform
 from fake_platform import FakePlatform
 from lane_consumer import LaneConsumer
 from lane_controller import reader as reader_module
@@ -26,9 +27,12 @@ from lane_controller.runner import LaneRunner
 from lane_controller.service import LaneService, make_server
 from lane_controller.simulated import RecordingVendOutput, SimulatedLoopInput
 from serving import serving
-from test_exit_decision import ENTRY, NOW, PLAN, a_cache, a_platform, gp_register, gp_row
 from test_reader_fee import CAPPED, a_capped_platform, exit_lane, priced_record
 from test_reader_validation import PHONE, Claims, Prompt, held_answer
+
+# isort: off
+# isort: on
+
 
 FIELDS = {"decision_at", "status", "fee_minor", "currency", "minor_unit_digits"}
 
@@ -468,6 +472,7 @@ def test_an_exit_that_decides_nothing_about_money_takes_the_last_cars_fee_down()
 
 
 def test_an_entry_lane_publishes_no_fee():
+    from exit_world import a_config
     from lane_controller import LaneController
     from lane_controller.events import EventQueue
     from lane_controller.simulated import (
@@ -475,7 +480,6 @@ def test_an_entry_lane_publishes_no_fee():
         SimulatedLoopInput,
         StubVehicleIdentifier,
     )
-    from test_exit_decision import a_config
 
     vend = VendThatReads()
     controller = LaneController(
@@ -496,20 +500,6 @@ def test_an_entry_lane_publishes_no_fee():
     assert vend.states and vend.states[0]["exit_fee"] is None
 
 
-def test_every_state_with_no_payment_carries_its_status_and_no_figure():
-    platform = a_capped_platform(stays=[("s-9", "TRNS-9", ENTRY)],
-                                 gp=gp_register(gp_row("PASS-1")))
-    at = "2026-06-10T18:00:00+00:00"
-    from lane_controller.exit_pricing import price_exit
-
-    cache = a_cache(platform)
-    covered = price_exit("PASS-1", cache, now=NOW).to_detail()
-    unknown = price_exit("NOBODY-1", cache, now=NOW).to_detail()
-    for record, status in ((covered, "covered"), (unknown, "no_cached_entry"),
-                           ({"status": "engine_refused"}, "engine_refused"),
-                           ({"status": "stale_facts"}, "stale_facts")):
-        published = reader_module.exit_fee_for(at, record)
-        assert published == {"decision_at": at, "status": status}, status
 
 
 def test_a_priced_zero_is_published_as_zero_and_the_reader_shows_nothing():

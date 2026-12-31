@@ -95,7 +95,7 @@ def build(*, crossings=(), identities=(ALLOWED,), banned=(), matcher="exact", di
         ),
     )
     cache = DecisionCache()
-    cache.load([Rule(plate="BANNED-1", allow=False)], default_action="allow")
+    cache.load([Rule(plate="BANNED-1", allow=False)])
     cache.banned = list(banned)
     platform = FakePlatform()
     vend = RecordingVendOutput()
@@ -277,7 +277,6 @@ def test_the_list_arrives_on_the_rules_payload_and_a_malformed_entry_is_left_out
     cache = DecisionCache()
     cache.load_payload(
         {
-            "default_action": "allow",
             "banned": [
                 {"id": "ban-1", "descriptor": BANNED_DESCRIPTOR},
                 {"id": "", "descriptor": "x"},
@@ -287,7 +286,7 @@ def test_the_list_arrives_on_the_rules_payload_and_a_malformed_entry_is_left_out
         }
     )
     assert cache.banned == [{"id": "ban-1", "descriptor": BANNED_DESCRIPTOR}]
-    cache.load_payload({"default_action": "allow"})
+    cache.load_payload({})
     assert cache.banned == [], "a platform with no list: none"
 
 

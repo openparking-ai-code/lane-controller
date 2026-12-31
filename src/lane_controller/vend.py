@@ -37,9 +37,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from .contract import (
+    CONTRACT_VERSION,
     VEND_BLOCKING,
     VEND_IDENTITY_KINDS,
     HealthState,
+    MalfunctionCode,
     TransitState,
     VendAuthority,
     VendCommanded,
@@ -48,9 +50,16 @@ from .contract import (
     is_idempotency_key,
     is_ticket_ref,
 )
-from .controller import DecisionAlreadyCompleted
-from .decision import ADMITS_PASSES_ONLY, Outcome, closed_to, decide, garage_admits
-from .interfaces import VehicleIdentity
+from .controller import DecisionAlreadyCompleted, VendUnconfirmed
+from .decision import (
+    ADMITS_PASSES_ONLY,
+    Fallback,
+    Outcome,
+    closed_to,
+    decide,
+    garage_admits,
+)
+from .interfaces import VehicleIdentity, VendNotSent
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +87,13 @@ MAX_HELD_KEYS = 256
 #: a consumer reasons about and the bytes are the one the machine does, and a
 #: future key shape cannot quietly widen the second by changing the first.
 MAX_HELD_BYTES = 64 * 1024
+
+
+#: The `code` of the `502` a completion gets when the relay did not confirm its
+#: pulse: the barrier MAY HAVE OPENED. Not a refusal code -- nothing refused
+#: anything -- and fixed, so a caller can tell a person to look at the lane
+#: rather than that it could not open.
+VEND_UNCONFIRMED = "vend_unconfirmed"
 
 
 class BadVendRequest(Exception):
@@ -194,6 +210,16 @@ def person_only(controller) -> bool:
         controller.config.direction == "entry"
         and garage_admits(controller.cache) == ADMITS_PASSES_ONLY
     )
+
+
+def needs_a_person(controller) -> bool:
+    """Whether the decision this lane last made is one only a person's word
+    may complete: it was made with NO RECORD of the car -- no picture and no
+    plate read at the lane's confidence (`Fallback.NO_PICTURE`). No record, no
+    opening by itself -- and a display code is a driver serving themselves,
+    not a person deciding."""
+    decision = controller.last_decision
+    return decision is not None and decision.fallback is Fallback.NO_PICTURE
 
 
 class AssistedVend:
@@ -404,8 +430,24 @@ class AssistedVend:
                     "it, only a person's word does (human_open_now or human_open_and_flag)"
                 ),
             )
+        # AND FOR A DECISION MADE WITH NO PICTURE OF THE CAR, likewise: no
+        # record, no opening by itself, and a display code is the lane opening
+        # by itself at the driver's own press. A person's word still opens it:
+        # the person is who decided, and the opening is recorded as theirs.
+        if (
+            needs_a_person(controller)
+            and request.authorised_by is VendAuthority.DISPLAY_CODE_CONFIRMED
+        ):
+            return VendRefused(
+                code=VendRefusal.NOT_COMPLETABLE.value,
+                error=(
+                    "this decision was made with no picture of the car; a display code does "
+                    "not open it, only a person's word does (human_open_now or "
+                    "human_open_and_flag)"
+                ),
+            )
         outcome = controller.last_decision.outcome
-        if outcome is Outcome.ALLOW:
+        if outcome is Outcome.ALLOW and not controller.allow_held():
             return VendRefused(
                 code=VendRefusal.NOT_COMPLETABLE.value,
                 error="the last decision was `allow`; it has already vended",
@@ -497,6 +539,13 @@ class AssistedVend:
                         "judged; a decision is one case and one case is one vend"
                     ),
                 ).to_dict()
+            except (VendNotSent, VendUnconfirmed) as exc:
+                # THE RELAY DID NOT TAKE THE PULSE, or did not confirm it. The
+                # caller is answered either way: a call left with no answer is
+                # a person told the lane is not there.
+                with self._state:
+                    self._in_progress = False
+                return self._failed_pulse(exc)
             body = VendCommanded(
                 event_cursor=controller.events.cursor,
                 # What it IS at the moment of the answer: a pending entry, made
@@ -520,6 +569,34 @@ class AssistedVend:
         )
         self.settling.start()
         return 202, body
+
+    @staticmethod
+    def _failed_pulse(exc: Exception) -> tuple[int, dict]:
+        """The answer to a completion whose pulse failed.
+
+        `VendNotSent` -- the relay certainly did not move, and the decision was
+        given back -- is `409 malfunction_active` naming `vend_relay_fault`: a
+        refusal worth retrying when that clears, which is what it is. Anything
+        else is `502`: the barrier may have opened, the decision stays
+        completed, and nobody is told it did not open.
+        """
+        if isinstance(exc, VendNotSent):
+            return 409, VendRefused(
+                code=VendRefusal.MALFUNCTION_ACTIVE.value,
+                error=(
+                    "the relay did not take the pulse, so the barrier did not move; this lane "
+                    f"has an active malfunction: {MalfunctionCode.VEND_RELAY_FAULT.value}"
+                ),
+                malfunction=MalfunctionCode.VEND_RELAY_FAULT.value,
+            ).to_dict()
+        return 502, {
+            "contract_version": CONTRACT_VERSION,
+            "code": VEND_UNCONFIRMED,
+            "error": (
+                "the relay did not confirm the pulse: the barrier may have opened, so look at "
+                "it. The decision stays completed; another vend needs another arrival"
+            ),
+        }
 
     def _settle(self, identity, at: str) -> None:
         """Resolve the transit UNDER THIS LANE'S OWN DEADLINE.
@@ -548,6 +625,9 @@ class AssistedVend:
         """
         controller = self._service.controller
         claim = _Once()
+        # The completion's own time keys what it set aside; its transit -- and
+        # the close -- happens at a held open's exit time.
+        when = controller.take_completion_transit_at(at)
         deadline = controller.config.loops.confirmation_window_seconds + (
             controller.config.settle_grace_s
         )
@@ -557,8 +637,9 @@ class AssistedVend:
                 # The arming read of the car being let in, which
                 # `complete_vend` set aside for this transit: kept with its stay.
                 controller.resolve_transit(
-                    identity, at, claim=claim, arming=controller.take_completion_arming(at),
+                    identity, when, claim=claim, arming=controller.take_completion_arming(at),
                     exit_id=controller.take_completion_exit_id(at),
+                    exit_pricing=controller.take_completion_pricing(at),
                 )
             except Exception:  # noqa: BLE001
                 # A settling thread that died silently would leave the transit
@@ -570,7 +651,7 @@ class AssistedVend:
         worker.join(deadline)
         try:
             if worker.is_alive() and claim.take():
-                controller.transit_timed_out(identity, at, deadline)
+                controller.transit_timed_out(identity, when, deadline)
             else:
                 # THE SETTLE HALF FLUSHES TOO. `complete_vend` delivered the
                 # identity, the relay's record and the pending entry before the

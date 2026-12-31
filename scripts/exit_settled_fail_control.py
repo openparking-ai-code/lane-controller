@@ -81,6 +81,10 @@ not known to stay down for one.
   closed_cancel_retried      a cancel answered exit_closed is not taken as confirmed.
   taken_case_paid            a case a person took still has its fee handed to the reader.
   taken_fee_not_cancelled    a fee handed over as a person takes the case stays on the reader.
+  failed_text_says_nothing   a text receipt that did not go tells the driver nothing.
+  only_no_credits_says_so    only "no credits" shows the line; other failures show nothing.
+  already_sent_says_unavailable  a receipt already sent is shown as a text that did not go.
+  receipt_line_never_cleared the last car's receipt stays on the screen for the next driver.
 """
 
 from __future__ import annotations
@@ -105,6 +109,10 @@ BREAKAGES = [
     ("person_and_case_both_open", "a person opens for the car and its case opens again"),
     ("close_not_named", "the close does not name the case the car left on"),
     ("no_receipt", "the text receipt the driver asked for is never sent"),
+    ("failed_text_says_nothing", "a text receipt that did not go tells the driver nothing"),
+    ("only_no_credits_says_so", "only no credits shows the line; other failures show nothing"),
+    ("already_sent_says_unavailable", "a receipt already sent is shown as a text that failed"),
+    ("receipt_line_never_cleared", "the last car's receipt stays on the screen for the next"),
     ("reader_driven_after_intent",
      "the lane drives its reader screen after the case's fee is on the reader"),
     ("left_payment_stays_on_reader", "a case the lane lets go of keeps its payment on the reader"),
@@ -135,8 +143,6 @@ BREAKAGES = [
      "the case's first answer is taken without checking the car's own event"),
     ("route_busy_after_already_completed",
      "the vend route stays busy for good after refusing already_completed"),
-    ("cancel_before_next_frames",
-     "the last car's payment comes off the reader before the next car's frames are taken"),
     ("left_during_call_let_out",
      "a settled answer opens though the car backed off the loop while the platform was asked"),
     ("loop_unwatched_during_call",

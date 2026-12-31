@@ -137,7 +137,7 @@ def test_an_empty_but_synced_cache_is_not_thrown_away(config):
     )
 
     empty_but_fresh = DecisionCache()
-    empty_but_fresh.load([], default_action="allow")
+    empty_but_fresh.load([])
     assert len(empty_but_fresh) == 0
     assert not empty_but_fresh.is_stale()
 

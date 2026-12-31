@@ -25,12 +25,20 @@ ACCEPTED_EXIT_CONFIRMATIONS = frozenset({CONFIRMED, UNCONFIRMABLE, HELD})
 class FakePlatform:
     def __init__(self, *, online: bool = True, default_action: str = "allow") -> None:
         self.online = online
+        # What an older platform sent as the garage's default for a car with no
+        # rule; the lane ignores it now (2026-11-08) and the fake keeps
+        # sending it, so every suite shows that a lane given it is unmoved.
         self.default_action = default_action
+        #: The garage's `transient_available`: True, False, or None (sent as
+        #: null, as the platform sends a garage that has not said).
+        self.transient_available: bool | None = None
         self.events: dict[str, dict] = {}  # event_id -> event
+        self.listed_as_parked: dict[str, dict] = {}
         self.event_deliveries = 0  # every accepted item, duplicates included
         self.opened: list[dict] = []
         #: The pictures the lane sent (U7f), by picture_ref.
         self.pictures: dict[str, dict] = {}
+        self.left_unpaid: dict[str, dict] = {}
         #: The banned list the rules payload serves (U7f).
         self.banned: list[dict] = []
         self.closed: list[dict] = []
@@ -51,9 +59,7 @@ class FakePlatform:
         #: set stating NO tax -- what a garage that charges none states -- so
         #: every fee here is the engine's quote alone unless a test says more.
         self.tax_sets: list[dict] = [{"effective_from": "2000-01-01T00:00:00.000000Z", "rules": []}]
-        self.entitlements: dict = {"complete": True,
-                                   "garage_pass": {"consulted": False, "reason": "not linked"},
-                                   "monthly_billing": {"consulted": False, "reason": "not linked"}}
+        self.entitlements: dict = {"complete": True}
         self.stays: list[dict] = []
         #: The garage's number of spaces (platform 0034), served on the slow
         #: read. None serves null -- a garage that has not stated one.
@@ -77,6 +83,7 @@ class FakePlatform:
         #: stand from the next ask on.
         self.exits: dict[str, dict] = {}
         self.exit_requests: list[tuple] = []
+        self.exit_looks: dict[str, dict] = {}
         self.exit_answer: dict = {"settled": True, "why": "paid"}
         #: What `/pay` answers `sent` as, or the refusal code it raises (409).
         self.exit_pay_sent: object = True
@@ -84,6 +91,14 @@ class FakePlatform:
         #: The refusal code `/pay/cancel` raises (409), as `exit_paid` or
         #: `payment_in_progress` (platform 0042); None cancels.
         self.exit_pay_cancel_refusal: str | None = None
+        #: What a phone typed at the exit is answered (platform 0019, 0037):
+        #: `{"outcome", "on_this_case"?}`; or the refusal code it raises
+        #: (409, or 429 `too_many_phone_tries`); `UNREACHABLE`: no answer.
+        self.exit_validation_answer: dict = {"outcome": "not_found"}
+        self.exit_validation_refusal = None
+        #: The platform's name for refusing a text receipt, or None: sent.
+        #: `UNREACHABLE`: the call does not get an answer at all.
+        self.exit_receipt_refusal = None
         #: The stay the platform's matcher finds for a case that names none
         #: (0037), or None: none found (`method: none`).
         self.exit_match_session: str | None = None
@@ -126,6 +141,7 @@ class FakePlatform:
             "space_class": "standard",
             "spaces": self.spaces,
             "default_action": self.default_action,
+            "transient_available": self.transient_available,
             "active": True,
             "rate_plans": list(self.rate_plans),
             "tax_sets": list(self.tax_sets),
@@ -180,6 +196,11 @@ class FakePlatform:
         self.qr_presentations += 1
         return dict(self.qr_answer)
 
+    def post_listed_as_parked(self, body: dict) -> dict:
+        self._check()
+        self.listed_as_parked.setdefault(body["event_id"], body)
+        return {"listed_as_parked": {"created": True}}
+
     def post_events(self, events: list[dict]) -> dict:
         self._check()
         for event in events:
@@ -212,6 +233,11 @@ class FakePlatform:
                 f"this request sent {'both' if plate else 'neither'}",
             )
         return plate or ticket_ref
+
+    def post_left_unpaid(self, body: dict) -> dict:
+        self._check()
+        self.left_unpaid.setdefault(body["event_id"], body)
+        return {"accepted": True}
 
     def post_picture(self, *, picture_ref: str, event_id: str, taken_at: str, image: bytes) -> dict:
         """The picture route (U7f): kept by its event, idempotent on its ref."""
@@ -334,7 +360,10 @@ class FakePlatform:
             # closes a case with no stay.
             self.closed.append({"event_id": event_id, "exit_id": exit_id, "exit_at": exit_at,
                                 "exit_confirmation": exit_confirmation,
-                                "local_decision": local_decision, **who})
+                                "local_decision": local_decision,
+                                **({"reader_shown": reader_shown}
+                                   if reader_shown is not None else {}),
+                                **who})
             self.exits[exit_id]["closed"] = True
             return {"session": None, "exit": dict(self.exits[exit_id]), "closed": True}
         identity = self._identity(plate, ticket_ref)
@@ -395,7 +424,8 @@ class FakePlatform:
             case.pop("why", None)
         return dict(case)
 
-    def open_exit(self, *, event_id: str, exit_at: str, session_id=None, id_fields=None) -> dict:
+    def open_exit(self, *, event_id: str, exit_at: str, session_id=None, id_fields=None,
+                  look=None) -> dict:
         """As the platform opens a case (0037, 0045): the stay the lane named,
         or the one its matcher finds (`exit_match_session`, None: none found).
         A case for a stay that already has an open case SUPERSEDES it -- the
@@ -404,6 +434,8 @@ class FakePlatform:
         of its own, and any other open case stays open."""
         self._check()
         self.exit_requests.append(("open", event_id, session_id, dict(id_fields or {})))
+        #: What each open said of the look check, by event id.
+        self.exit_looks[event_id] = dict(look or {})
         for case in self.exits.values():
             if case["event_id"] == event_id:
                 return self._case(case["id"])
@@ -451,9 +483,23 @@ class FakePlatform:
             raise PlatformRejected(409, "{}", self.exit_pay_cancel_refusal)
         return self._case(exit_id)
 
+    def exit_validation(self, exit_id: str, phone: str) -> dict:
+        self._check()
+        self.exit_requests.append(("validation", exit_id, phone))
+        if self.exit_validation_refusal == "UNREACHABLE":
+            raise PlatformUnreachable("the validation call got no answer")
+        if self.exit_validation_refusal is not None:
+            status = 429 if self.exit_validation_refusal == "too_many_phone_tries" else 409
+            raise PlatformRejected(status, "{}", self.exit_validation_refusal)
+        return dict(self.exit_validation_answer)
+
     def exit_receipt(self, exit_id: str, phone: str) -> None:
         self._check()
         self.exit_requests.append(("receipt", exit_id, phone))
+        if self.exit_receipt_refusal == "UNREACHABLE":
+            raise PlatformUnreachable("the receipt call got no answer")
+        if self.exit_receipt_refusal is not None:
+            raise PlatformRejected(409, "{}", self.exit_receipt_refusal)
 
     # -- what the tests assert on -----------------------------------------
 

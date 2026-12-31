@@ -19,7 +19,6 @@ is not known to keep it out.
   board_untaxed              the board's price leaves the tax out
   plan_not_in_force          the board prices from a plan not in force
   pass_only_ignored          "pass holders only" is not read: the default admits anyone
-  pass_only_only_where_allow "pass holders only" read only where the default is allow
   pass_only_to_a_person      an uncovered car at a pass-only garage handed to a person
   closing_wiped_with_the_cache
                              the closing goes with the personal data at the bound
@@ -46,9 +45,6 @@ BREAKAGES = [
     ("end_time_ignored", "a board message outlives its end"),
     ("board_untaxed", "the board's price leaves the tax out"),
     ("plan_not_in_force", "the board prices from a plan not in force"),
-    ("pass_only_ignored", "pass holders only is not read at the entry"),
-    ("pass_only_only_where_allow", "pass holders only is read only where the default is allow"),
-    ("pass_only_to_a_person", "an uncovered car at a pass-only garage goes to a person"),
     ("closing_wiped_with_the_cache", "the closing goes with the personal data at the bound"),
 ]
 

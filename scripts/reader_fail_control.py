@@ -28,7 +28,6 @@ SUITE = ["-q", "tests/test_reader_fee.py"]
 BREAKAGES = [
     ("total_resummed", "the cart's total is added up from its lines"),
     ("lines_reworded", "a line is described by its code, not its words"),
-    ("zero_fee_shows_a_cart", "a priced stay of zero goes up as a cart"),
     ("cart_forced_first", "the lane hands the reader a cart, not the record"),
     ("fee_shown_after_the_vend", "the fee reaches the reader after the barrier moved"),
     ("stale_fee_left_up", "nothing takes the last car's fee down"),

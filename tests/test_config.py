@@ -215,7 +215,7 @@ def build_from(path: Path, crossings, *, second_arming_loop: bool = True):
     """A whole lane wired from a CONFIG FILE, so the declaration is what drives it."""
     config = LaneConfig.from_file(path)
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     vend = RecordingVendOutput()
     controller = LaneController(
         config,

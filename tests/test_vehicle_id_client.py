@@ -70,7 +70,7 @@ def test_a_fallback_read_cannot_open_a_barrier_even_on_an_allow_all_lane():
     still not vend, because the lane never learned a plate to allow.
     """
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     c = client_returning({"cursor": 1, "read": a_read(outcome=FALLBACK, confidence=0.93)})
 
     decision = decide(c.identify([a_frame()]), cache, confidence_threshold=0.85)
@@ -209,15 +209,17 @@ def test_the_lanes_rule_lookup_is_a_second_gate_the_engine_does_not_share():
     from lane_controller import Rule
 
     cache = DecisionCache()
-    cache.load([Rule(plate="PERMIT001", allow=True)], default_action="deny")
+    cache.load([Rule(plate="PERMIT001", allow=True)])
+    # A permit-list garage: pass and monthly only (`transient_available: false`).
+    cache.transient_available = False
 
     confident_nonsense = a_read(identity=Identity(plate="X7QK2ZB"), confidence=0.9991)
     c = client_returning({"cursor": 1, "read": confident_nonsense})
 
     decision = decide(c.identify([a_frame()]), cache, confidence_threshold=0.99)
     assert not decision.should_vend
-    # DENY on a deny-default garage, FALLBACK on one that prices unknown
-    # vehicles; either way the barrier stays down and the reason is recorded.
+    # DENY where a register is held and does not cover it, FALLBACK where none
+    # is held; either way the barrier stays down and the reason is recorded.
     assert decision.outcome in (Outcome.DENY, Outcome.FALLBACK)
 
 
@@ -226,7 +228,8 @@ def test_the_second_gate_still_lets_a_known_vehicle_through():
     from lane_controller import Rule
 
     cache = DecisionCache()
-    cache.load([Rule(plate="PERMIT001", allow=True)], default_action="deny")
+    cache.load([Rule(plate="PERMIT001", allow=True)])
+    cache.transient_available = False
     c = client_returning({"cursor": 1, "read": a_read(identity=Identity(plate="PERMIT001"))})
 
     decision = decide(c.identify([a_frame()]), cache, confidence_threshold=0.99)
@@ -245,7 +248,7 @@ def test_no_vehicle_present_reaches_the_lane_as_its_own_outcome():
     """D3. Not a fallback. A fallback ends in a ticket and a human; this ends in
     nothing at all, because there is no car."""
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     c = client_returning({"cursor": 1, "read": a_presence_read()})
 
     decision = decide(c.identify([a_frame()]), cache, confidence_threshold=0.85)
@@ -260,7 +263,7 @@ def test_a_vehicle_with_an_unreadable_plate_is_a_fallback_not_a_refusal():
     plate presence would get wrong: a car with a filthy plate is a legitimate
     entry and must be admitted to the fallback path."""
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     unreadable = a_read(presence=True, identity=Identity(), confidence=0.31, outcome=FALLBACK)
     c = client_returning({"cursor": 1, "read": unreadable})
 
@@ -282,7 +285,7 @@ def test_presence_not_measured_behaves_exactly_as_before():
     """The control that protects every existing lane. `None` is not `False`, and
     a lane with no reference view must not start refusing customers."""
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     c = client_returning({"cursor": 1, "read": a_read(presence=None)})
 
     identity = c.identify([a_frame()])
@@ -302,5 +305,5 @@ def test_a_falsy_check_on_presence_would_break_every_unconfigured_lane():
     unmeasured = VehicleIdentity(plate="ABC123", confidence=0.99, presence=None)
     assert not unmeasured.presence, "the trap only exists because None is falsy"
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     assert decide(unmeasured, cache, confidence_threshold=0.85).outcome is Outcome.ALLOW

@@ -299,14 +299,14 @@ def _post_json(url: str, payload: dict, timeout: float) -> dict:
         return json.loads(body)
 
 
-#: What a search may answer, as the platform's shadow run reads it.
+#: What a search may answer, as the platform reads it.
 SEARCH_OUTCOMES = frozenset({"match", "tie", "no_match"})
 
 
 class VehicleIdSearch:
     """Implements `BannedMatcher` over the identity service's `POST /v1/searches`
-    -- the route and the body the platform's exit search sends
-    (`platform/src/shadow.js`): the descriptor, the candidates as `{id,
+    -- the route and the body the platform's exit search sends: the
+    descriptor, the candidates as `{id,
     descriptor}`, and the stated thresholds, which have no default.
 
     A match or a tie is a banned car: either way the service found the car

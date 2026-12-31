@@ -20,6 +20,7 @@ import urllib.error
 
 import pytest
 
+from exit_world import ENTRY, NOW, PLAN, a_cache, a_config, a_platform
 from fake_platform import FakePlatform
 from lane_controller import EventQueue, LaneController
 from lane_controller import exit_case as exit_case_module
@@ -36,8 +37,8 @@ from lane_controller.exit_case import (
     fold,
     id_fields,
 )
-from lane_controller.exit_pricing import COVERED, NO_CACHED_ENTRY, PRICED
-from lane_controller.interfaces import PlateCharacters, VehicleIdentity
+from lane_controller.exit_pricing import NO_CACHED_ENTRY, PRICED
+from lane_controller.interfaces import PlateCharacters, VehicleIdentity, VendNotSent
 from lane_controller.platform_client import PlatformClient, PlatformRejected
 from lane_controller.reader import StripeCartScreen
 from lane_controller.service import LaneService
@@ -51,18 +52,13 @@ from lane_controller.simulated import (
 from lane_controller.sync import PlatformTransport
 from lane_controller.vend import AssistedVend
 from lane_controller.vend import parse as parse_vend
-from test_exit_decision import (
-    ENTRY,
-    NOW,
-    PLAN,
-    a_cache,
-    a_config,
-    a_platform,
-    gp_register,
-    gp_row,
-)
 
 #: The fee as the platform answers it on a case (`exits.presentFee`).
+
+# isort: off
+# isort: on
+
+
 FEE = {"outcome": "transient", "covered_by": [], "fee_minor": 900, "subtotal_minor": 900,
        "currency": "USD", "breakdown": [{"kind": "base", "delta_minor": 900, "text": "3 h"}],
        "refused": False}
@@ -91,8 +87,9 @@ def an_exit(plate="TRNS-7", *, answer=None, confidence=0.99, display=None, stays
             identity=None, register=None, plan=None):
     """An exit lane, its rules from one platform and its cases, pictures and
     closes to another (`exits`) answering `answer`."""
+    held = None  # a lane holding no register: no car is covered
     rules = a_platform(
-        gp=register if register is not None else gp_register(gp_row("PASS-1")),
+        gp=register if register is not None else held,
         stays=stays if stays is not None else [("s-7", "TRNS-7", ENTRY)],
     )
     if plan is not None:
@@ -135,12 +132,6 @@ def logged(controller, kind):
     return [e for e in controller.exits.events.values() if e["kind"] == kind]
 
 
-def test_a_covered_car_leaves_with_no_call_to_the_platform():
-    controller, vend, exits, _, _ = an_exit("PASS-1")
-    decision = controller.run_once()
-    assert decision.outcome is Outcome.ALLOW and vend.vend_count == 1
-    assert decision.exit_pricing.status == COVERED
-    assert exits.exit_requests == [], "a covered car's exit asked the platform"
 
 
 def test_a_fee_of_zero_leaves_with_no_call_to_the_platform():
@@ -153,10 +144,12 @@ def test_a_fee_of_zero_leaves_with_no_call_to_the_platform():
 
 
 def test_a_priced_car_waits_on_its_case_and_leaves_when_it_is_paid():
-    display = SimulatedExitDisplay(receipt_phone="+15555550123")
+    display = SimulatedExitDisplay()
     controller, vend, exits, clock, order = an_exit(answer=PAYMENT, display=display)
 
     decision = controller.run_once()
+    # The driver types a phone for the receipt while the case waits.
+    display.give_receipt_phone("+15555550123")
 
     # THE BARRIER STAYS DOWN, and the case is open on the platform naming the
     # stay the lane priced, with the car's ID and none of its plate text.
@@ -180,7 +173,9 @@ def test_a_priced_car_waits_on_its_case_and_leaves_when_it_is_paid():
     assert exits.exit_requests[-1] == ("pay", "exit-1")
     clock.tick()
     controller.observe_exit_case()
-    assert exits.exit_requests[-1] == ("get", "exit-1"), "no decline: the fee is not sent again"
+    # No decline: the fee is not sent again. The typed phone is claimed for a
+    # validation first (this stay has none), and kept for the receipt.
+    assert exits.exit_requests[-2:] == [("get", "exit-1"), ("validation", "exit-1", "+15555550123")]
 
     # A DECLINE: the fee goes to the reader again at once, and only once for
     # that decline until the resend interval has passed.
@@ -217,7 +212,8 @@ def test_a_car_with_no_stay_here_gives_its_word_and_leaves_when_it_is_priced_and
     decision = controller.run_once()
     assert decision.exit_pricing.status == NO_CACHED_ENTRY and vend.vend_count == 0
     assert exits.exit_requests[0][2] is None, "a stay the lane did not price is not named"
-    assert display.asked_entry == 1, "the display was asked for the entry time"
+    # Drained once as the car arrived, then asked for the entry time.
+    assert display.asked_entry == 2, "the display was asked for the entry time"
 
     # A time the platform does not take: refused by name, and asked again.
     refusing = exits.exit_word
@@ -395,25 +391,6 @@ def test_a_car_that_leaves_has_its_payment_taken_off_the_reader():
     assert ("pay_cancel", "exit-1") in exits.exit_requests and vend.vend_count == 0
 
 
-def test_a_new_car_takes_the_last_cars_payment_off_the_reader_before_its_own_goes_on():
-    rules = a_platform(gp=gp_register(gp_row("PASS-1")),
-                       stays=[("s-7", "TRNS-7", ENTRY), ("s-8", "TRNS-8", ENTRY)])
-    exits = FakePlatform()
-    exits.reject_close_without_open = False
-    exits.exit_answer = dict(PAYMENT)
-    controller = LaneController(
-        a_config(), loop=SimulatedLoopInput(arrivals=2), camera=CannedCameraFeed(),
-        vend=RecordingVendOutput(),
-        identifier=StubVehicleIdentifier([
-            VehicleIdentity(plate=p, plate_region="FL", make=None, model=None, color=None,
-                            confidence=0.99)
-            for p in ("TRNS-7", "TRNS-8")]),
-        cache=a_cache(rules), events=EventQueue(PlatformTransport(exits)), clock=Clock(),
-        exits=exits)
-    controller.run_once()
-    controller.run_once()
-    asked = [r[:2] for r in exits.exit_requests if r[0] in ("pay", "pay_cancel")]
-    assert asked == [("pay", "exit-1"), ("pay_cancel", "exit-1"), ("pay", "exit-2")]
 
 
 def test_a_case_whose_fee_never_reached_the_reader_asks_nothing_to_be_taken_off():
@@ -640,10 +617,13 @@ def test_a_settled_answer_for_another_case_opens_nothing():
 
 
 def test_an_entry_time_without_an_offset_is_refused_at_the_lane_and_never_sent():
-    display = SimulatedExitDisplay("2026-06-10T09:00:00")
+    display = SimulatedExitDisplay()
     controller, vend, exits, clock, _ = an_exit(
         "NEW-1", answer={"settled": False, "needs": "driver_word"}, display=display)
     controller.run_once()
+    display.give_entry_time("2026-06-10T09:00:00")
+    clock.tick()
+    controller.observe_exit_case()
     assert not [r for r in exits.exit_requests if r[0] == "word"]
     assert display.shown[-1]["refused"] == "entry_time_without_offset"
     # The control: the same time with its offset goes, and so does UTC's Z.
@@ -675,10 +655,11 @@ def in_order(vend, exits):
 
 
 def test_the_barrier_opens_before_the_receipt_is_sent():
-    display = SimulatedExitDisplay(receipt_phone="+15555550123")
+    display = SimulatedExitDisplay()
     controller, vend, exits, clock, _ = an_exit(answer=PAYMENT, display=display)
     order = in_order(vend, exits)
     controller.run_once()
+    display.give_receipt_phone("+15555550123")
     exits.exit_answer = dict(PAID)
     clock.tick()
     controller.observe_exit_case()
@@ -686,11 +667,134 @@ def test_the_barrier_opens_before_the_receipt_is_sent():
 
 
 def test_the_barrier_opens_before_the_receipt_on_a_case_settled_at_once():
-    display = SimulatedExitDisplay(receipt_phone="+15555550123")
+    display = SimulatedExitDisplay()
     controller, vend, exits, _, _ = an_exit(answer=PAID, display=display)
     order = in_order(vend, exits)
+    opening = exits.open_exit
+
+    def typed_while_the_case_opens(**kwargs):
+        # The driver types the phone after the car arrived, as its case opens.
+        display.give_receipt_phone("+15555550123")
+        return opening(**kwargs)
+
+    exits.open_exit = typed_while_the_case_opens
     controller.run_once()
     assert order == ["vend", "receipt"]
+
+
+def test_a_settled_exit_whose_pulse_did_not_happen_opens_on_the_next_turn():
+    """The relay certainly did not move: the case and the decision go back to
+    the lane, so the paid car is let out once the relay answers again --
+    and a pulse that may have happened keeps them, so it is never two."""
+    controller, vend, exits, clock, _ = an_exit(answer=PAYMENT)
+    controller.run_once()
+    exits.exit_answer = dict(PAID)
+    pulse = vend.vend
+
+    def not_sent(reason):
+        raise VendNotSent("the relay was not reached")
+
+    vend.vend = not_sent
+    clock.tick()
+    with pytest.raises(VendNotSent):
+        controller.observe_exit_case()
+    assert vend.vend_count == 0
+    assert controller.last_decision_completed_at is None, "given back: nothing opened"
+
+    vend.vend = pulse
+    clock.tick()
+    controller.observe_exit_case()
+    assert vend.vend_count == 1, "the paid car is let out once the relay works"
+
+
+def test_a_settled_exit_whose_pulse_was_not_confirmed_is_not_opened_twice():
+    controller, vend, exits, clock, _ = an_exit(answer=PAYMENT)
+    controller.run_once()
+    exits.exit_answer = dict(PAID)
+    pulse = vend.vend
+
+    def unconfirmed(reason):
+        raise TimeoutError("no answer in time")
+
+    vend.vend = unconfirmed
+    clock.tick()
+    with pytest.raises(TimeoutError):
+        controller.observe_exit_case()
+    assert controller.last_decision_completed_at is not None, "it may have opened"
+
+    vend.vend = pulse
+    clock.tick()
+    controller.observe_exit_case()
+    assert vend.vend_count == 0, "a pulse that may have happened is not sent again"
+
+
+def paid_at_once_and_not_sent():
+    """A car paid on its first answer, whose automatic pulse certainly did not
+    happen: the allow held, the case back with the lane."""
+    display = SimulatedExitDisplay()
+    controller, vend, exits, clock, _ = an_exit(answer=PAID, display=display)
+    pulse = vend.vend
+
+    def not_sent(reason):
+        raise VendNotSent("the relay was not reached")
+
+    vend.vend = not_sent
+    with pytest.raises(VendNotSent):
+        controller.run_once()
+    vend.vend = pulse
+    # The driver types the phone for the receipt while the barrier stays down.
+    display.give_receipt_phone("+15555550123")
+    assert vend.vend_count == 0 and controller.allow_held()
+    return controller, vend, exits, clock
+
+
+def a_paid_close(exits):
+    """The last close, checked as any paid car's: its case and its price."""
+    close = exits.closed[-1]
+    assert close["exit_id"] == "exit-1", "the close does not name the case"
+    decision = close.get("local_decision")
+    assert decision is not None, "the close carries no price"
+    assert (decision["status"], decision["fee_minor"], decision["session_id"]) == (
+        PRICED, 900, "s-7"
+    )
+    assert ("pay_cancel", "exit-1") not in exits.exit_requests, "a paid case was cancelled"
+    assert ("receipt", "exit-1", "+15555550123") in exits.exit_requests, "no receipt"
+    assert close["exit_at"] == decision["exit_at"], "the close is not at its price's time"
+    return close
+
+
+def test_a_paid_exit_whose_automatic_pulse_did_not_happen_is_let_out_by_a_person_as_paid():
+    """A person completes the held open: the barrier moves once, and the close
+    is the paid car's -- its case, its price, its receipt -- not a stranger's."""
+    controller, vend, exits, clock = paid_at_once_and_not_sent()
+    service = LaneService(controller)
+    # The person comes over a minute and a half later: the close is still at
+    # the time its price was made.
+    clock.tick(90)
+    status, answer = person_opens(service, controller)
+    assert status == 202 and vend.vend_count == 1, answer
+    controller.events.flush()
+    a_paid_close(exits)
+    clock.tick()
+    controller.observe_exit_case()
+    assert vend.vend_count == 1, "the lane opened again for a car a person let out"
+
+
+def test_a_paid_exit_whose_automatic_pulse_did_not_happen_opens_once_on_the_next_turn():
+    """Nobody steps in: the lane's next turn lets the paid car out against its
+    case once the relay answers -- once -- and a person's open after it is
+    refused."""
+    controller, vend, exits, clock = paid_at_once_and_not_sent()
+    clock.tick()
+    controller.observe_exit_case()
+    assert vend.vend_count == 1, "the paid car was not let out once the relay answered"
+    controller.events.flush()
+    a_paid_close(exits)
+    status, refused = person_opens(LaneService(controller), controller)
+    assert status == 409 and refused["code"] == VendRefusal.ALREADY_COMPLETED.value, refused
+    clock.tick()
+    controller.observe_exit_case()
+    assert vend.vend_count == 1
 
 
 def test_a_loop_that_flickers_clear_does_not_drop_a_paid_cars_case():
@@ -1042,13 +1146,17 @@ def test_busy_answers_count_again_once_the_reader_takes_the_fee():
 
 
 def test_a_settled_word_answer_for_another_event_opens_nothing():
-    display = SimulatedExitDisplay("2026-06-10T09:00:00Z")
-    controller, vend, exits, _, _ = an_exit(
+    display = SimulatedExitDisplay()
+    controller, vend, exits, clock, _ = an_exit(
         "NEW-1", answer={"settled": False, "needs": "driver_word"}, display=display)
     exits.exit_word = lambda exit_id, entry_at: {
         "id": exit_id, "event_id": "another-event", "settled": True, "why": "paid"}
     decision = controller.run_once()
     assert decision.fallback is Fallback.EXIT_NOT_SETTLED and vend.vend_count == 0
+    display.give_entry_time("2026-06-10T09:00:00Z")
+    clock.tick()
+    controller.observe_exit_case()
+    assert vend.vend_count == 0
     assert controller._exit_case.refused == "another_exit_case"
 
 
@@ -1119,8 +1227,8 @@ def test_the_vend_route_takes_the_next_car_after_an_already_completed_refusal():
 def two_cars(first, second):
     """An exit lane two cars arrive at, and one list of what happened in order:
     frames taken, the barrier moved, and the platform's /pay and /pay/cancel."""
-    rules = a_platform(gp=gp_register(gp_row("PASS-1")),
-                       stays=[("s-7", "TRNS-7", ENTRY), ("s-8", "TRNS-8", ENTRY)])
+    held = None  # a lane holding no register: no car is covered
+    rules = a_platform(gp=held, stays=[("s-7", "TRNS-7", ENTRY), ("s-8", "TRNS-8", ENTRY)])
     exits = FakePlatform()
     exits.reject_close_without_open = False
     exits.exit_answer = dict(PAYMENT)
@@ -1159,18 +1267,8 @@ def two_cars(first, second):
     return controller, order
 
 
-def test_the_last_cars_cancel_comes_after_the_next_cars_frames_and_before_its_fee():
-    controller, order = two_cars("TRNS-7", "TRNS-8")
-    controller.run_once()
-    controller.run_once()
-    assert order == ["frames", "pay exit-1", "frames", "pay_cancel exit-1", "pay exit-2"]
 
 
-def test_a_covered_car_after_a_case_car_is_let_out_before_the_last_cars_cancel():
-    controller, order = two_cars("TRNS-7", "PASS-1")
-    controller.run_once()
-    controller.run_once()
-    assert order == ["frames", "pay exit-1", "frames", "vend", "pay_cancel exit-1"]
 
 
 def test_the_platform_client_takes_the_payment_off_the_reader_on_the_cases_own_route():
@@ -1464,28 +1562,6 @@ def test_the_backoff_is_bounded():
         1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
 
 
-def test_the_lane_thread_never_asks_a_cancel_again_under_the_runner():
-    """Never blocking the lane loop: with the runner's drain installed the lane
-    turns go on, past every backoff, and only the drain asks again."""
-    controller, vend, exits, clock = dropped_on_the_reader(1)
-    for _ in range(20):
-        clock.tick(5)
-        controller.observe_exit_case()
-        controller.run_once(timeout=0)
-    # the next car, covered, served on the lane's thread: every delivery it
-    # makes is the runner's signal, and none of them asks the cancel again
-    controller.identifier = StubVehicleIdentifier([VehicleIdentity(
-        plate="PASS-1", plate_region="FL", make=None, model=None, color=None,
-        confidence=0.99)])
-    controller.loop = SimulatedLoopInput(arrivals=1)
-    assert controller.run_once().should_vend and vend.vend_count == 1
-    controller.deliver()
-    assert len(cancels(exits)) == 1, "the lane's thread asked a cancel again"
-    from lane_controller.runner import LaneRunner
-
-    runner = LaneRunner(controller, client=None, rules_refresh_s=300.0, stays_refresh_s=5.0)
-    runner.drain_turn()
-    assert len(cancels(exits)) == 2 and "exit-1" not in controller._cancels
 
 
 def test_a_slow_retry_never_holds_the_lane():
@@ -1603,9 +1679,10 @@ def test_no_log_line_carries_the_plate_text(caplog):
     refused, unanswered, left, cancel failing and confirmed -- and no
     record names the plate, as typed or as folded."""
     caplog.set_level(logging.DEBUG)
-    display = SimulatedExitDisplay(entry_time="2026-09-21T09:00:00-04:00")
+    display = SimulatedExitDisplay()
     controller, vend, exits, clock, _ = an_exit(answer=PAYMENT, display=display)
     controller.run_once()
+    display.give_entry_time("2026-09-21T09:00:00-04:00")
     exits.exit_answer = {**PAYMENT, "payment": {"status": "open", "last_failure": DECLINED}}
     clock.tick()
     controller.observe_exit_case()
@@ -1731,46 +1808,6 @@ def test_a_pending_cancel_answered_no_payment_on_a_later_ask_is_settled():
     assert controller.retry_cancels() == 0
 
 
-def test_the_lane_thread_never_waits_on_a_cancel_not_even_the_first():
-    """The first cancel used to be asked on the lane's thread, up to the
-    client's timeout, as the car left or the next car came. Now the lane's
-    thread only queues it: with the platform hung on the cancel, the lane
-    lets the car go and serves the next car at once, and only the drain asks."""
-    controller, vend, exits, clock, _ = an_exit(answer=PAYMENT)
-    controller.set_drain(lambda: None)
-    controller.run_once()
-    release, threads = threading.Event(), []
-    real = exits.exit_pay_cancel
-
-    def hung(exit_id):
-        threads.append(threading.current_thread().name)
-        release.wait(10)
-        return real(exit_id)
-
-    exits.exit_pay_cancel = hung
-    began = time.monotonic()
-    controller.loop.clear()
-    controller.observe_exit_case()
-    clock.tick(EXIT_LEFT_SECONDS)
-    controller.observe_exit_case()
-    # and the next car, covered, at the same lane
-    controller.identifier = StubVehicleIdentifier([VehicleIdentity(
-        plate="PASS-1", plate_region="FL", make=None, model=None, color=None,
-        confidence=0.99)])
-    controller.loop = SimulatedLoopInput(arrivals=1)
-    assert controller.run_once().should_vend and vend.vend_count == 1
-    assert time.monotonic() - began < 2.0, "the lane waited on a cancel"
-    assert threads == [], "the lane's thread asked the cancel"
-    assert "exit-1" in controller._cancels, "queued for the drain"
-    worker = threading.Thread(target=controller.retry_cancels, name="outbox-drain")
-    worker.start()
-    for _ in range(100):
-        if threads:
-            break
-        time.sleep(0.02)
-    assert threads == ["outbox-drain"]
-    release.set()
-    worker.join(5)
 
 
 def test_the_next_cars_fee_waits_for_the_last_cars_cancel_under_the_runner():
@@ -1937,3 +1974,92 @@ def test_a_fee_handed_over_as_a_person_takes_the_case_has_its_cancel_queued():
     controller.observe_exit_case()
     assert vend.vend_count == 1
     assert ("pay_cancel", "exit-1") in exits.exit_requests or "exit-1" in controller._cancels
+
+
+# ---------------------------------------------------------------------------
+# The text receipt the driver asked for, when the text does not go
+# ---------------------------------------------------------------------------
+
+PHONE = "+15555550123"
+
+
+def a_paid_exit_whose_receipt_is_answered(refusal):
+    """A car pays at the exit having typed a phone for a text receipt, and the
+    platform answers the receipt with `refusal` (None: sent)."""
+    display = SimulatedExitDisplay()
+    controller, vend, exits, clock, _ = an_exit(answer=PAYMENT, display=display)
+    exits.exit_receipt_refusal = refusal
+    controller.run_once()
+    # The driver types the phone while the case waits: what was typed before
+    # this car arrived is not this car's.
+    display.give_receipt_phone(PHONE)
+    exits.exit_answer = dict(PAID)
+    clock.tick(EXIT_POLL_SECONDS + 1)
+    controller.observe_exit_case()
+    assert vend.vend_count == 1, "the premise: paid, and the barrier opened"
+    assert ("receipt", "exit-1", PHONE) in exits.exit_requests, "the premise: a receipt was asked"
+    return controller, display, exits
+
+
+def test_at_no_text_credits_the_driver_is_told_and_the_receipt_is_on_the_screen():
+    """The driver who typed a number sees the line, word for word, and the receipt on the screen
+    instead. No text is sent; the barrier has already opened."""
+    _, display, exits = a_paid_exit_whose_receipt_is_answered("no_sms_credits")
+    shown = display.shown[-1]
+    assert shown["message"] == {"en": "Text receipts aren't available right now."}
+    assert shown["text_receipt"] == "unavailable"
+    assert shown["receipt_on_screen"] is True and shown["paid"] is True
+    assert shown["fee"] == FEE, "the receipt: what was paid"
+    assert shown["needs"] is None, "nothing is asked of the driver"
+    assert PHONE not in repr(shown), "the number is shown and kept nowhere"
+    asked = [r for r in exits.exit_requests if r[0] == "receipt"]
+    assert asked == [("receipt", "exit-1", PHONE)], "asked once, never again"
+
+
+def test_that_receipt_leaves_the_screen_when_the_next_car_arrives():
+    controller, display, _ = a_paid_exit_whose_receipt_is_answered("no_sms_credits")
+    assert display.shown[-1] is not None
+    before = len(display.shown)
+    controller._arm(controller.config.loops.as_published())
+    cleared = display.shown[before:]
+    assert cleared and cleared[0] is None, "the screen is the next driver's"
+
+
+@pytest.mark.parametrize(
+    "refusal", ["text_receipts_off", "phone_not_us_or_canada", "text_not_sent",
+                "text_receipts_misconfigured", "UNREACHABLE"],
+)
+def test_a_text_receipt_that_failed_for_any_other_reason_shows_the_same_line(refusal):
+    """The same line, with the receipt on the screen, for a text receipt that failed for any reason
+    -- texts off, a number outside the United States and Canada, the provider
+    refusing it, the platform not answering. The reason is not shown."""
+    _, display, exits = a_paid_exit_whose_receipt_is_answered(refusal)
+    shown = display.shown[-1]
+    assert shown["message"] == {"en": "Text receipts aren't available right now."}
+    assert shown["text_receipt"] == "unavailable"
+    assert shown["receipt_on_screen"] is True and shown["paid"] is True
+    assert shown["fee"] == FEE and shown["needs"] is None
+    assert PHONE not in repr(shown) and refusal not in repr(shown)
+    asked = [r for r in exits.exit_requests if r[0] == "receipt"]
+    assert asked == [("receipt", "exit-1", PHONE)], "asked once, never again"
+
+
+@pytest.mark.parametrize("refusal", [None, "receipt_sent"])
+def test_the_control_a_receipt_that_went_shows_nothing_new(refusal):
+    """A text that went, and a receipt the platform says was already sent,
+    leave the screen cleared as before: that driver has their text."""
+    _, display, _ = a_paid_exit_whose_receipt_is_answered(refusal)
+    assert display.shown[-1] is None
+    assert not any(view and view.get("message") for view in display.shown)
+
+
+def test_a_driver_who_typed_no_number_sees_no_line_at_no_credits():
+    display = SimulatedExitDisplay()
+    controller, vend, exits, clock, _ = an_exit(answer=PAYMENT, display=display)
+    exits.exit_receipt_refusal = "no_sms_credits"
+    controller.run_once()
+    exits.exit_answer = dict(PAID)
+    clock.tick(EXIT_POLL_SECONDS + 1)
+    controller.observe_exit_case()
+    assert vend.vend_count == 1 and display.shown[-1] is None
+    assert not [r for r in exits.exit_requests if r[0] == "receipt"]

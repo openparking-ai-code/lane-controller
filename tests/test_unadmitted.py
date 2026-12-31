@@ -102,7 +102,7 @@ def build(
         ),
     )
     cache = DecisionCache()
-    cache.load([Rule(plate="BANNED-1", allow=False)], default_action="allow")
+    cache.load([Rule(plate="BANNED-1", allow=False)])
     vend = RecordingVendOutput()
     if loops_impl is not None:
         loops = loops_impl
@@ -542,7 +542,7 @@ def a_lane_that_completes(
         settle_grace_s=grace,
     )
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     controller = LaneController(
         config,
         loop=SimulatedLoopInput(arrivals=1),

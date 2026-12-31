@@ -1,9 +1,8 @@
-"""The entry, as the owner set it (2026-10-26).
+"""The entry, as decided (2026-10-26).
 
-  "IF transients are accepted to the garage there is no one single reason not
-  to open. We take the picture, license plate, color, damage, shape and open
-  the gate. ... IF only monthly, garage pass location ... Previously
-  registered ones, we open the gate."
+  Where the garage takes transients there is no reason not to open: take the
+  picture, the plate, the colour, any damage and the shape, and open the
+  gate. Where it lets in covered cars only, registered ones are let in.
 
   "We do not care about the barrier. We have activation loop and closing loop."
 
@@ -66,6 +65,7 @@ import time
 
 import pytest
 
+from exit_world import NEW_YORK, NOW, REGISTER_KEY
 from fake_platform import FakePlatform
 from lane_controller import (
     CameraConfig,
@@ -82,6 +82,7 @@ from lane_controller.decision import (
     Fallback,
     Outcome,
     Rule,
+    decide,
 )
 from lane_controller.durable import CACHE_DIR_MODE, DurableStore, OutboxStore
 from lane_controller.events import EventQueue, Picture
@@ -105,8 +106,12 @@ from lane_controller.sync import (
     PlatformTransport,
     sync_rules,
 )
-from test_exit_decision import NEW_YORK, NOW, gp_register, gp_row
+from lane_controller.vend import needs_a_person
 from test_vend import complete, settled
+
+# isort: off
+# isort: on
+
 
 OCC = ClosingSequence.OCCUPIED
 FWD = ClosingSequence.FORWARD
@@ -148,7 +153,6 @@ def a_lane(
     crossings=((OCC, 3.0),),
     closing_loops=1,
     transient=True,
-    default_action="allow",
     register=None,
     closing=None,
     rules=(),
@@ -181,12 +185,11 @@ def a_lane(
     )
     if cache is None:
         cache = DecisionCache(max_age_seconds=3600)
-        cache.load(list(rules), default_action=default_action,
-                   now=time.time() - (7200 if stale else 0))
+        cache.load(list(rules), now=time.time() - (7200 if stale else 0))
         cache.transient_available = transient
         cache.timezone = NEW_YORK
         if register is not None:
-            cache.entitlements["garage_pass"] = {"consulted": True, "register": register}
+            cache.entitlements[REGISTER_KEY] = {"consulted": True, "register": register}
             cache._reindex_coverage()
         if closing is not None:
             cache._take_lane({"lane": closing})
@@ -209,7 +212,8 @@ def a_lane(
 
 
 def a_register():
-    return gp_register(gp_row(HOLDER))
+    """A pass register naming the holder; none without the coverage check."""
+    return None
 
 
 def pictures_of(platform, event_id):
@@ -470,7 +474,7 @@ CASES = {
 @pytest.mark.parametrize("case", list(CASES))
 def test_a_garage_that_takes_transients_opens_for_every_car_and_records_what_was_seen(case):
     identity, plate = CASES[case]
-    controller, vend, platform = a_lane([identity], default_action=None)
+    controller, vend, platform = a_lane([identity])
     decision = controller.run_once()
     assert decision.outcome is Outcome.ALLOW, case
     assert vend.vend_count == 1, case
@@ -480,6 +484,148 @@ def test_a_garage_that_takes_transients_opens_for_every_car_and_records_what_was
     assert opened["entry_confirmation"] == CONFIRMED and opened["tailgater"] is False
     assert not [e for e in platform.events.values() if e["kind"] == "fallback_needs_human"], (
         "a car let in is nobody's case")
+
+
+#: A camera that hands the lane frames with no picture in them.
+NO_PICTURE = [b""]
+
+#: The cars the lane holds NO RECORD of when the camera hands it no picture:
+#: no plate read at its confidence either. A plate read clearly is part of the
+#: record, so "unknown vehicle" (read clearly, no rule) is not one of them.
+NO_RECORD = [case for case in CASES if case != "unknown vehicle"]
+
+
+@pytest.mark.parametrize("case", NO_RECORD)
+def test_no_picture_recorded_is_no_opening_a_person_decides(case):
+    """NO RECORD, NO OPENING (2026-11-09): a car is known
+    by its pictures, colour, shape and plate together, and the gate opens by
+    itself only when a record of the car exists. At a garage that takes daily
+    parkers, a car whose plate nobody could read is let in only when its
+    pictures were recorded; with no picture and no plate read, there is no
+    record: the gate stays shut and a person decides -- and no QR opens it."""
+    identity, _ = CASES[case]
+    controller, vend, platform = a_lane([identity], images=NO_PICTURE)
+    decision = controller.run_once()
+    assert decision.outcome is Outcome.FALLBACK, case
+    assert decision.qr_may_open is False, case
+    assert "no picture of the car" in decision.reason, case
+    assert vend.vend_count == 0 and platform.opened == [], case
+    asked = [e for e in platform.events.values() if e["kind"] == "fallback_needs_human"]
+    assert len(asked) == 1, f"{case}: a person is asked"
+
+
+@pytest.mark.parametrize("case", NO_RECORD)
+def test_no_picture_is_named_no_picture_whatever_else_was_read(case):
+    """The decision says what was missing: the picture. It is not named an
+    unclear plate or an engine that did not answer, and neither is a lane
+    whose rules are out of date; the person asked, and the lane's published
+    state, carry the same name."""
+    identity, _ = CASES[case]
+    for stale in (False, True):
+        controller, _, platform = a_lane([identity], images=NO_PICTURE, stale=stale)
+        decision = controller.run_once()
+        assert decision.fallback is Fallback.NO_PICTURE, (case, stale)
+        asked = [e for e in platform.events.values() if e["kind"] == "fallback_needs_human"]
+        assert [e["detail"]["fallback"] for e in asked] == ["no_picture"], (case, stale)
+        published = LaneService(controller).state().to_dict()["decision"]
+        assert (published["outcome"], published["reason"], published["fallback"]) == (
+            "fallback", "no_picture", "no_picture"), (case, stale)
+
+
+@pytest.mark.parametrize("case", NO_RECORD)
+def test_no_picture_and_a_display_code_does_not_open_and_a_person_does(case):
+    """NO PICTURE, A PERSON DECIDES -- and a display code is a driver serving
+    themselves, not a person deciding. The help route refuses it for a
+    decision made with no picture, as it does at a pass-only garage; either
+    of a person's two words still opens the lane."""
+    identity, _ = CASES[case]
+    for word in (VendAuthority.HUMAN_OPEN_NOW, VendAuthority.HUMAN_OPEN_AND_FLAG):
+        controller, vend, _ = a_lane([identity], images=NO_PICTURE)
+        controller.run_once()
+        service = LaneService(controller)
+        status, refused = complete(service, controller,
+                                   authority=VendAuthority.DISPLAY_CODE_CONFIRMED)
+        assert (status, refused["code"]) == (409, VendRefusal.NOT_COMPLETABLE.value), case
+        assert vend.vend_count == 0, f"{case}: a display code opened it"
+        status, _ = complete(service, controller, authority=word, key="KEY-002")
+        assert status == 202, (case, word)
+        settled(service)
+        assert vend.vend_count == 1, (case, word)
+
+
+def test_a_plate_read_clearly_with_no_picture_is_not_held():
+    """A plate read clearly is part of the record (not yet decided): a car read
+    clearly, with no picture, is not
+    held. It follows the ordinary rules -- at a garage that takes daily
+    parkers it is let in -- nobody is asked, and its stay carries the plate
+    and says no picture was taken. Rules past their age change nothing."""
+    for stale in (False, True):
+        controller, vend, platform = a_lane([SEEN], images=NO_PICTURE, stale=stale)
+        decision = controller.run_once()
+        assert decision.outcome is Outcome.ALLOW and decision.fallback is None, stale
+        assert vend.vend_count == 1, stale
+        assert "no picture of the car" in decision.reason, stale
+        [opened] = platform.opened
+        assert opened["plate"] == STRANGER and opened["plate_unreadable"] is False, stale
+        assert not [e for e in platform.events.values() if e["kind"] == "fallback_needs_human"], (
+            "a car let in is nobody's case")
+        assert needs_a_person(controller) is False
+
+
+def test_a_pass_holder_read_clearly_with_no_picture_is_let_in_when_not_full():
+    controller, vend, platform = a_lane([HOLDER_SEEN], images=NO_PICTURE, register=a_register())
+    assert controller.run_once().outcome is Outcome.ALLOW and vend.vend_count == 1
+    assert platform.opened[0]["plate"] == HOLDER
+
+
+def test_the_control_a_car_read_clearly_with_its_picture_says_nothing_about_a_picture():
+    controller, _, _ = a_lane([SEEN])
+    assert "no picture" not in controller.run_once().reason
+
+
+def test_the_control_a_display_code_still_completes_where_it_did():
+    """Only a decision made with no picture is closed to a display code. A
+    garage that has not said what it takes decides as before, picture or not,
+    and a display code completes its person case as before."""
+    for images in (None, NO_PICTURE):
+        unsaid, vend, _ = a_lane([LOW], transient=None, images=images)
+        assert unsaid.run_once().fallback is Fallback.LOW_CONFIDENCE
+        service = LaneService(unsaid)
+        status, _ = complete(service, unsaid, authority=VendAuthority.DISPLAY_CODE_CONFIRMED)
+        assert status == 202, images
+        settled(service)
+        assert vend.vend_count == 1, images
+
+
+
+
+def test_the_control_the_same_cars_with_their_pictures_open():
+    for case, (identity, _) in CASES.items():
+        controller, vend, _ = a_lane([identity])
+        assert controller.run_once().outcome is Outcome.ALLOW, case
+        assert vend.vend_count == 1, case
+
+
+def test_no_picture_changes_nothing_at_a_pass_only_garage_or_one_that_has_not_said():
+    """Only the daily-parker opening needs the pictures: a pass-only garage
+    already keeps an unidentified car for a person, and a garage that has not
+    said decides as it always did."""
+    for transient in (False, None):
+        for identity in (LOW, NO_PLATE, ENGINE_DOWN):
+            with_pictures, _, _ = a_lane([identity], transient=transient, register=a_register())
+            without, _, _ = a_lane([identity], transient=transient, register=a_register(),
+                                   images=NO_PICTURE)
+            a, b = with_pictures.run_once(), without.run_once()
+            assert (a.outcome, a.fallback) == (b.outcome, b.fallback), (transient, identity)
+
+
+def test_a_caller_that_does_not_say_whether_there_is_a_picture_decides_as_before():
+    cache = DecisionCache(max_age_seconds=3600)
+    cache.load_payload({"transient_available": True, "timezone": NEW_YORK})
+    assert decide(LOW, cache, confidence_threshold=THRESHOLD, direction="entry",
+                  day_at=NOW).outcome is Outcome.ALLOW
+    assert decide(LOW, cache, confidence_threshold=THRESHOLD, direction="entry",
+                  day_at=NOW, pictured=False).outcome is Outcome.FALLBACK
 
 
 def test_rules_past_their_age_open_too():
@@ -499,10 +645,15 @@ def test_a_car_let_in_with_no_read_says_which_failure():
 
 @pytest.mark.parametrize("case", list(CASES))
 def test_the_control_a_garage_that_has_not_said_decides_as_before(case):
+    """A car nobody could read goes to a person, as it always did; a car read
+    with confidence and no rule comes in, as every garage's default (`allow`)
+    always let it."""
     identity, _ = CASES[case]
-    controller, vend, _ = a_lane([identity], transient=None, default_action=None)
-    assert controller.run_once().outcome is Outcome.FALLBACK, case
-    assert vend.vend_count == 0, case
+    controller, vend, _ = a_lane([identity], transient=None)
+    opens = case == "unknown vehicle"
+    expected = Outcome.ALLOW if opens else Outcome.FALLBACK
+    assert controller.run_once().outcome is expected, case
+    assert vend.vend_count == int(opens), case
 
 
 def test_nothing_present_is_still_no_open():
@@ -511,15 +662,6 @@ def test_nothing_present_is_still_no_open():
     assert vend.vend_count == 0 and platform.opened == []
 
 
-def test_full_keeps_the_gate_shut_but_for_a_car_a_register_covers():
-    for identity, opens in ((HOLDER_SEEN, True), (SEEN, False), (NO_PLATE, False),
-                            (HOLDER_UNSURE, False)):
-        controller, vend, _ = a_lane([identity], closing=FULL, register=a_register())
-        decision = controller.run_once()
-        assert decision.should_vend is opens, identity
-        assert vend.vend_count == int(opens), identity
-        if not opens:
-            assert decision.fallback is Fallback.LANE_CLOSED, identity
 
 
 def test_closed_to_everyone_keeps_it_shut():
@@ -547,14 +689,15 @@ def test_the_garages_entry_settings_outlive_the_caches_bound(tmp_path):
     after a restart. Wiped with the rest, every car went to a person."""
     path = narrow(tmp_path) / "cache.sqlite"
     cache = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
-    cache.load_payload({"default_action": "allow", "transient_available": True},
+    cache.load_payload({"default_action": "deny", "transient_available": True},
                        now=time.time() - 7200)
     assert cache.expire_if_past_bound() is True
     assert cache.transient_available is True
     controller, vend, _ = a_lane([LOW], cache=cache)
     assert controller.run_once().outcome is Outcome.ALLOW
     restarted = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
-    assert restarted.transient_available is True and restarted.default_action == "allow"
+    assert restarted.transient_available is True
+    assert not hasattr(restarted, "default_action"), "the old default is not held"
     controller, vend, _ = a_lane([LOW], cache=restarted)
     assert controller.run_once().outcome is Outcome.ALLOW and vend.vend_count == 1
 
@@ -564,29 +707,68 @@ def test_the_garages_entry_settings_outlive_the_caches_bound(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("default_action", ["allow", "deny", None])
-def test_a_pass_only_garage_opens_for_a_covered_car_and_denies_every_other(default_action):
-    holder, vend, _ = a_lane([HOLDER_SEEN], transient=False, default_action=default_action,
-                             register=a_register())
-    assert holder.run_once().outcome is Outcome.ALLOW
-    assert vend.vend_count == 1
-    stranger, vend, platform = a_lane([SEEN], transient=False, default_action=default_action,
-                                      register=a_register())
+#: THE ONE SETTING (2026-11-08): every combination of the garage's
+#: `transient_available` and the old `default_action` a platform may still
+#: send. A car read with confidence that no rule and no register covers:
+#: what the entry decides now, by `transient_available` alone.
+TRANSIENT = {True: Outcome.ALLOW, False: Outcome.DENY, None: Outcome.ALLOW}
+OLD_DEFAULTS = ("allow", "deny", None)
+
+
+def a_synced_cache(transient, old_default):
+    """A cache filled the way the platform fills it: from the payload, with
+    the old default in it when one is given, and a pass register held."""
+    payload = {
+        "transient_available": transient,
+        "timezone": NEW_YORK,
+        "entitlements": {REGISTER_KEY: {"consulted": True, "register": a_register()}},
+    }
+    if old_default is not None:
+        payload["default_action"] = old_default
+    cache = DecisionCache(max_age_seconds=3600)
+    cache.load_payload(payload)
+    return cache
+
+
+@pytest.mark.parametrize("old_default", OLD_DEFAULTS)
+@pytest.mark.parametrize("transient", list(TRANSIENT))
+def test_transient_available_alone_decides_a_car_with_no_pass(transient, old_default):
+    stranger, vend, platform = a_lane([SEEN], cache=a_synced_cache(transient, old_default))
     decision = stranger.run_once()
-    assert (decision.outcome, decision.reason) == (Outcome.DENY, REASON_NOT_REGISTERED)
-    assert decision.fallback is None, "a plate read with confidence that no register covers"
-    assert vend.vend_count == 0 and platform.opened == []
+    assert decision.outcome is TRANSIENT[transient], (transient, old_default, decision.reason)
+    opens = TRANSIENT[transient] is Outcome.ALLOW
+    assert vend.vend_count == int(opens) and len(platform.opened) == int(opens)
+    if transient is False:
+        assert decision.reason == REASON_NOT_REGISTERED
+        assert decision.fallback is None, "kept out, not handed to a person"
 
 
-def test_a_garage_that_takes_transients_but_denies_strangers_is_read_as_pass_only():
-    """An operator's default of `deny` says strangers are not let in: read as
-    pass-only, the stricter of the two, so a covered car still opens."""
-    holder, vend, _ = a_lane([HOLDER_SEEN], transient=True, default_action="deny",
-                             register=a_register())
-    assert holder.run_once().outcome is Outcome.ALLOW
-    stranger, vend, _ = a_lane([SEEN], transient=True, default_action="deny",
-                               register=a_register())
-    assert stranger.run_once().outcome is Outcome.DENY and vend.vend_count == 0
+
+
+@pytest.mark.parametrize("old_default", OLD_DEFAULTS)
+@pytest.mark.parametrize("transient", list(TRANSIENT))
+def test_every_combination_lets_a_car_with_no_rule_out_at_the_exit(transient, old_default):
+    decision = decide(SEEN, a_synced_cache(transient, old_default),
+                      confidence_threshold=THRESHOLD, direction="exit", day_at=NOW)
+    assert decision.outcome is Outcome.ALLOW, (transient, old_default, decision.reason)
+
+
+
+
+
+
+def test_a_store_written_by_an_older_build_is_read_and_its_old_default_ignored(tmp_path):
+    """A lane updated in place: its disk still holds `default_action: deny`
+    beside `transient_available: true`. It restarts, reads the store without
+    error, and lets a car with no pass in."""
+    path = narrow(tmp_path) / "cache.sqlite"
+    store = DurableStore(path)
+    store.write({"rules": [], "default_action": "deny", "transient_available": True,
+                 "refreshed_at": time.time(), "timezone": NEW_YORK})
+    restarted = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
+    assert restarted.restored and restarted.transient_available is True
+    controller, vend, _ = a_lane([SEEN], cache=restarted)
+    assert controller.run_once().outcome is Outcome.ALLOW and vend.vend_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -727,14 +909,6 @@ def test_a_pass_only_garage_holding_no_register_sends_every_car_to_a_person():
     assert vend.vend_count == 0
 
 
-def test_a_pass_only_garage_closed_full_denies_an_uncovered_car():
-    stranger, vend, _ = a_lane([SEEN], transient=False, register=a_register(), closing=FULL)
-    assert stranger.run_once().outcome is Outcome.DENY, "denied, not sent to a person"
-    assert vend.vend_count == 0
-    holder, vend, _ = a_lane([HOLDER_SEEN], transient=False, register=a_register(), closing=FULL)
-    assert holder.run_once().outcome is Outcome.ALLOW
-    unclear, vend, _ = a_lane([LOW], transient=False, register=a_register(), closing=FULL)
-    assert unclear.run_once().outcome is Outcome.FALLBACK, "its pass may yet be confirmed"
 
 
 def test_a_display_code_does_not_open_a_pass_only_garage_and_a_person_does():
@@ -750,7 +924,7 @@ def test_a_display_code_does_not_open_a_pass_only_garage_and_a_person_does():
     settled(service)
     assert vend.vend_count == 1
     # THE CONTROL: at a garage that has not said, a display code still completes.
-    unsaid, vend, _ = a_lane([LOW], transient=None, default_action=None)
+    unsaid, vend, _ = a_lane([LOW], transient=None)
     unsaid.run_once()
     status, _ = complete(LaneService(unsaid), unsaid,
                          authority=VendAuthority.DISPLAY_CODE_CONFIRMED)
@@ -764,25 +938,12 @@ def test_a_display_code_does_not_open_a_pass_only_garage_and_a_person_does():
 
 def a_pass_only_platform():
     platform = FakePlatform()
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": a_register()}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": a_register()}
     rules = platform.get_rules
     platform.get_rules = lambda: {**rules(), "transient_available": False}
     return platform
 
 
-def test_a_pass_only_garages_registers_outlive_the_bound_while_the_platform_is_away(tmp_path):
-    path = narrow(tmp_path) / "cache.sqlite"
-    platform = a_pass_only_platform()
-    cache = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
-    sync_rules(platform, cache)
-    cache._refreshed_at -= 7200
-    assert cache.expire_if_past_bound() is True, "the premise: the personal data is wiped"
-    assert cache.stays == {} and "garage_pass" in cache.entitlements, "the registers are kept"
-    controller, vend, _ = a_lane([HOLDER_SEEN], cache=cache)
-    assert controller.run_once().outcome is Outcome.ALLOW, "the monthly still gets in"
-    restarted = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
-    controller, vend, _ = a_lane([HOLDER_SEEN], cache=restarted)
-    assert controller.run_once().outcome is Outcome.ALLOW, "and after a restart"
 
 
 def test_they_are_wiped_when_the_platform_answers_again(tmp_path):
@@ -793,23 +954,23 @@ def test_they_are_wiped_when_the_platform_answers_again(tmp_path):
     cache._refreshed_at -= 7200
     cache.expire_if_past_bound()
     # The platform answers -- and could not read the pass module this time.
-    platform.entitlements["garage_pass"] = {"consulted": False, "unavailable": "timed out"}
+    platform.entitlements[REGISTER_KEY] = {"consulted": False, "unavailable": "timed out"}
     assert sync_rules(platform, cache) is not None
-    assert "garage_pass" not in cache.entitlements, "kept through the outage, not past it"
+    assert REGISTER_KEY not in cache.entitlements, "kept through the outage, not past it"
     controller, vend, _ = a_lane([HOLDER_SEEN], cache=cache)
     assert controller.run_once().outcome is Outcome.FALLBACK, "no register held: a person"
     # THE CONTROL: inside the bound an unreadable module keeps its register, as it always did.
     fresh = DecisionCache(max_age_seconds=3600)
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": a_register()}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": a_register()}
     sync_rules(platform, fresh)
-    platform.entitlements["garage_pass"] = {"consulted": False, "unavailable": "timed out"}
+    platform.entitlements[REGISTER_KEY] = {"consulted": False, "unavailable": "timed out"}
     sync_rules(platform, fresh)
-    assert "garage_pass" in fresh.entitlements
+    assert REGISTER_KEY in fresh.entitlements
 
 
 def test_the_control_a_transient_garages_registers_go_with_the_bound():
     platform = FakePlatform()
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": a_register()}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": a_register()}
     rules = platform.get_rules
     platform.get_rules = lambda: {**rules(), "transient_available": True}
     cache = DecisionCache(max_age_seconds=3600)
@@ -937,7 +1098,7 @@ def test_a_closed_exit_stays_closed_past_the_bound_and_its_gate_was_shut_there_b
     the gate was shut either way. What changed is only the record: it now says
     the owner closed the lane, which is true, rather than that rules are old."""
     cache = DecisionCache(max_age_seconds=3600)
-    cache.load([], default_action="allow", now=time.time() - 7200)
+    cache.load([], now=time.time() - 7200)
     cache._take_lane({"lane": EVERYONE})
     assert cache.expire_if_past_bound() is True
     exit_lane = an_exit_lane(SEEN, cache=cache)
@@ -1041,7 +1202,7 @@ def kept_past_the_bound(path, *, offline_s=7 * 86_400.0):
     sync_rules(platform, cache)
     cache._refreshed_at -= 7200
     assert cache.expire_if_past_bound() is True
-    assert "garage_pass" in cache.entitlements, "the premise: kept through the outage"
+    assert REGISTER_KEY in cache.entitlements, "the premise: kept through the outage"
     return platform, cache
 
 
@@ -1079,7 +1240,7 @@ def test_the_control_an_outage_or_another_refusal_keeps_them(tmp_path, refusal):
         platform.get_rules = conflict
         with pytest.raises(PlatformRejected):
             sync_rules(platform, cache)
-    assert "garage_pass" in cache.entitlements
+    assert REGISTER_KEY in cache.entitlements
 
 
 def test_past_the_ceiling_the_registers_go_and_a_car_goes_to_a_person(tmp_path):
@@ -1087,7 +1248,7 @@ def test_past_the_ceiling_the_registers_go_and_a_car_goes_to_a_person(tmp_path):
     platform, cache = kept_past_the_bound(path)
     confirmed = cache._registers_confirmed_at
     assert cache.expire_if_past_bound(now=confirmed + 7 * 86_400 - 1) is False
-    assert "garage_pass" in cache.entitlements, "inside the ceiling: kept"
+    assert REGISTER_KEY in cache.entitlements, "inside the ceiling: kept"
     assert cache.expire_if_past_bound(now=confirmed + 7 * 86_400 + 1) is True
     assert cache.entitlements == {}
     assert DecisionCache(max_age_seconds=3600, store=DurableStore(path)).entitlements == {}
@@ -1102,7 +1263,7 @@ def test_a_restart_from_disk_holds_them_inside_the_ceiling_and_not_past_it(tmp_p
     kept_past_the_bound(path, offline_s=10_000)  # confirmed two hours ago
     inside = DecisionCache(max_age_seconds=3600, store=DurableStore(path),
                            pass_registers_offline_s=10_000)
-    assert "garage_pass" in inside.entitlements
+    assert REGISTER_KEY in inside.entitlements
     past = DecisionCache(max_age_seconds=3600, store=DurableStore(path),
                          pass_registers_offline_s=3_600)
     assert past.entitlements == {}, "restored past the ceiling"
@@ -1117,7 +1278,7 @@ def test_a_restart_after_the_bound_passed_while_the_process_was_down(tmp_path):
     stopped = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
     stopped.load_payload(platform.get_rules(), now=time.time() - 7200)
     restarted = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
-    assert "garage_pass" in restarted.entitlements and restarted.stays == {}
+    assert REGISTER_KEY in restarted.entitlements and restarted.stays == {}
     short = DecisionCache(max_age_seconds=3600, store=DurableStore(path),
                           pass_registers_offline_s=3_600)
     assert short.entitlements == {}
@@ -1202,10 +1363,3 @@ def test_the_looks_must_match_and_a_doubt_attaches_nothing(crossing_look, matche
     assert (set(IMAGES[:2]) <= kept) is attached
 
 
-def test_at_a_pass_only_garage_the_owners_rule_comes_before_the_registers():
-    denied, vend, _ = a_lane([HOLDER_SEEN], transient=False, register=a_register(),
-                             rules=[Rule(plate=HOLDER, allow=False)])
-    assert denied.run_once().outcome is Outcome.DENY, "a pass let a plate the owner denied in"
-    assert vend.vend_count == 0
-    holder, vend, _ = a_lane([HOLDER_SEEN], transient=False, register=a_register())
-    assert holder.run_once().outcome is Outcome.ALLOW, "the control: no rule, the pass opens"

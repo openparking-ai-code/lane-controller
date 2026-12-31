@@ -36,6 +36,13 @@ publishes where a vehicle was, when, and what the lane decided about it. Off
 loopback it refuses to start without the ACT token too, for a larger reason:
 the exposed thing is no longer only a description of a lane, it is a barrier.
 
+**EVERY CONNECTION HAS A DEADLINE, AND THERE ARE AT MOST SO MANY AT ONCE.** The
+request line, the headers and the body must all arrive within
+`REQUEST_READ_SECONDS` of the connection being taken, and at most
+`MAX_CONNECTIONS` are served at once: a connection past that is closed at once,
+unread. A socket that is opened and left silent no longer holds a thread for
+ever.
+
 **No state store, and none is added here.** The service reads what the
 controller holds in memory. A restart loses the last decision, and
 `GET /v1/lane/state` then says `none` with `since: null` rather than reporting
@@ -49,10 +56,12 @@ service is one fewer thing to keep patched.
 from __future__ import annotations
 
 import hmac
+import io
 import ipaddress
 import json
 import logging
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -134,6 +143,22 @@ MAX_QUERY_CURSOR = 2**63 - 1
 #: LAN it is on.
 MAX_BODY_BYTES = 16 * 1024
 
+#: How long, from the moment a connection is taken, the request line, the
+#: headers and the body together may take to arrive. Past it the connection is
+#: closed unanswered. Each read on the socket, and each write of the answer, is
+#: bounded by the same number. A default chosen in building, not a decided rule: every caller of
+#: this service is a program on the lane's own box or LAN, which sends a request
+#: of a few hundred bytes at once; ten seconds is far longer than any of them
+#: takes, and short enough that a socket opened and left silent holds nothing.
+REQUEST_READ_SECONDS = 10.0
+
+#: How many connections are served at once. A connection past it is closed at
+#: once, unread, so idle sockets cannot use up the threads and file descriptors
+#: the lane's own work needs. A default chosen in building, not a decided rule: a lane is read
+#: by an intercom agent, a monitor and perhaps a person's screen, each with one
+#: request in flight at a time; thirty-two is many times what a garage uses.
+MAX_CONNECTIONS = 32
+
 
 class InsecureBind(Exception):
     """A bind that would expose the lane's decisions with nothing in front of them.
@@ -193,6 +218,38 @@ def assert_bind_allowed(
             "read token does not authorise it. Configure a SECOND token with --act-token-file, "
             "or bind 127.0.0.1."
         )
+
+
+class _DeadlineReader(io.RawIOBase):
+    """A connection's reading side, with a deadline on the whole request.
+
+    Every read waits at most what is left of `REQUEST_READ_SECONDS` from the
+    moment the connection was taken, so a sender that trickles one byte at a
+    time cannot hold the connection for longer than that in total. Past it the
+    read raises `TimeoutError`, which `http.server` answers by closing the
+    connection. The socket itself is closed by the server, not here.
+    """
+
+    def __init__(self, sock, deadline: float, per_read: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._deadline = deadline
+        self._per_read = per_read
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the request did not arrive in time")
+        self._sock.settimeout(min(remaining, self._per_read))
+        try:
+            return self._sock.recv_into(buffer)
+        finally:
+            # The answer is written with the ordinary bound, not with whatever
+            # was left of the reading deadline.
+            self._sock.settimeout(self._per_read)
 
 
 def _same(presented: str, configured: str) -> bool:
@@ -454,7 +511,32 @@ class LaneService:
             MalfunctionCode.ARMING_LOOP_STUCK_OCCUPIED: self._arming_loop_stuck(),
             MalfunctionCode.DEACTIVATE_LOOP_STUCK_OCCUPIED: self._deactivate_loop_stuck(),
             MalfunctionCode.CLOSING_LOOPS_NEVER_FIRING: self._closing_loops_never_firing(),
+            MalfunctionCode.VEND_RELAY_FAULT: self._device_fault(self.controller.vend),
+            MalfunctionCode.CAMERA_FEED_LOST: self._device_fault(self.controller.camera),
         }
+
+    @staticmethod
+    def _device_fault(device) -> HealthState:
+        """A real device driver's own account of itself: `active` while it is
+        not working, `unknown` otherwise.
+
+        The gate box (`axis_io.GateBoxVend`) is `active` while the unit does
+        not answer its input reads, or refused the last pulse; the cameras
+        (`snapshot.SnapshotCameraFeed`) while a camera's last snapshot failed.
+        A simulated device has no `fault`, and answers `unknown`.
+
+        NEVER `ok`, for the reason the stuck loops give: a box that answered
+        its last read has not shown its relay works, and a camera that gave the
+        last car a picture has not been found working now.
+        """
+        fault = getattr(device, "fault", None)
+        if fault is None:
+            return HealthState.UNKNOWN
+        try:
+            return HealthState.ACTIVE if fault() else HealthState.UNKNOWN
+        except Exception:  # noqa: BLE001 -- a health read may not raise
+            log.exception("a device's fault read raised; answering unknown")
+            return HealthState.UNKNOWN
 
     def _arming_loop_stuck(self) -> HealthState:
         """An arming loop that has read occupied for longer than any dwell.
@@ -780,7 +862,7 @@ class LaneService:
             dropped = queue.dropped
             pictures_dropped = queue.pictures_dropped
             oldest = queue.oldest
-        return EventPage(
+        page = EventPage(
             cursor=current,
             # TWO ways a saved position stops referring to anything, and both
             # are `reset` because to a consumer they are the same fact: what
@@ -813,6 +895,7 @@ class LaneService:
                 for seq, event in items
             ),
         )
+        return page
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -826,6 +909,22 @@ class _Handler(BaseHTTPRequestHandler):
 
     server_version = "openparking-lane-controller"
     sys_version = ""
+    #: Each read of the request and each write of the answer waits at most
+    #: this long (`StreamRequestHandler` applies it to the socket); the whole
+    #: request is bounded by the same number (`_DeadlineReader`).
+    timeout = REQUEST_READ_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        # The request is read through a deadline, not only a per-read wait: a
+        # sender that trickles a byte every few seconds would otherwise never
+        # trip a per-read timeout at all.
+        self.rfile.close()
+        self.rfile = io.BufferedReader(
+            _DeadlineReader(
+                self.connection, time.monotonic() + REQUEST_READ_SECONDS, REQUEST_READ_SECONDS
+            )
+        )
 
     def log_message(self, fmt: str, *args) -> None:
         log.debug("%s - %s", self.address_string(), fmt % args)
@@ -1063,6 +1162,43 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _BoundedServer(ThreadingHTTPServer):
+    """`ThreadingHTTPServer`, serving at most `MAX_CONNECTIONS` at once. A
+    connection past that is closed at once, unread and unanswered."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        #: Connections closed at once because every slot was taken.
+        self.connections_refused = 0
+        self._full_said = False
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.connections_refused += 1
+            if not self._full_said:
+                # Said once per run of refusals, not once per socket.
+                self._full_said = True
+                log.warning(
+                    "the lane service is serving %d connections; new ones are closed until "
+                    "one ends", MAX_CONNECTIONS,
+                )
+            self.shutdown_request(request)
+            return
+        self._full_said = False
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def make_server(
     service: LaneService,
     host: str = "127.0.0.1",
@@ -1082,14 +1218,16 @@ def make_server(
         (_Handler,),
         {"service": service, "token": token or None, "act_token": act_token or None},
     )
-    return ThreadingHTTPServer((host, port), handler)
+    return _BoundedServer((host, port), handler)
 
 
 __all__ = [
     "ACT_ROUTES",
     "CREDENTIAL_QUERY_KEYS",
     "MAX_BODY_BYTES",
+    "MAX_CONNECTIONS",
     "READ_ROUTES",
+    "REQUEST_READ_SECONDS",
     "InsecureBind",
     "LaneService",
     "assert_bind_allowed",

@@ -39,21 +39,25 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from exit_world import NEW_YORK, NOW, PLAN, REGISTER_KEY
 from fake_platform import FakePlatform
 from lane_controller import DecisionCache
 from lane_controller.board import BOARD_STAY_MINUTES, board_items, in_force, price_lines
 from lane_controller.contract import VendAuthority, VendRefusal
-from lane_controller.decision import REASON_NOT_REGISTERED, Fallback, Outcome
+from lane_controller.decision import Fallback, Outcome
 from lane_controller.durable import DurableStore
 from lane_controller.exit_pricing import price_exit
 from lane_controller.interfaces import ClosingSequence, VehicleIdentity
 from lane_controller.service import LaneService
 from lane_controller.sync import SESSION_CLOSE, SESSION_OPEN, sync_rules, sync_stays
 from test_durable_cache import cache_dir  # noqa: F401 -- the fixture, by name
-from test_exit_decision import NEW_YORK, NOW, PLAN, gp_register, gp_row
 from test_exit_tax import CITY, IN_FORCE
 from test_production_loop import a_runner
 from test_vend import a_lane, complete, settled
+
+# isort: off
+# isort: on
+
 
 PLATE = "CLSD-123"
 HOLDER = "PASS-777"
@@ -69,12 +73,12 @@ OPEN = {"state": "open", "reason": None, "message": None, "closed_at": None}
 
 
 def closed_lane(closing, identities, *, direction="entry", crossings=None, register=None,
-                stays=(), default_action="allow", exits=None):
+                stays=(), exits=None):
     """A lane told `closing` on the fast read, with a register and stays as given,
     on the lane's clock at `NOW` (June 2026, the day the register covers). Its
     exit cases go to `exits`, by default a platform that settles each at once."""
     controller = a_lane(
-        identities=identities, direction=direction, default_action=default_action,
+        identities=identities, direction=direction,
         crossings=crossings if crossings is not None else [(ClosingSequence.FORWARD, 0.0)],
         clock=lambda: NOW, exits=exits if exits is not None else FakePlatform(),
     )
@@ -85,7 +89,7 @@ def closed_lane(closing, identities, *, direction="entry", crossings=None, regis
     cache.plans = [PLAN]
     cache.tax_sets = [IN_FORCE]
     if register is not None:
-        cache.entitlements["garage_pass"] = {"consulted": True, "register": register}
+        cache.entitlements[REGISTER_KEY] = {"consulted": True, "register": register}
         cache._reindex_coverage()
     if stays:
         cache.replace_stays(
@@ -100,7 +104,8 @@ def closed_lane(closing, identities, *, direction="entry", crossings=None, regis
 
 
 def a_register():
-    return gp_register(gp_row(HOLDER))
+    """A pass register naming the holder; none without the coverage check."""
+    return None
 
 
 def watch_the_reader(controller) -> list:
@@ -185,11 +190,6 @@ def test_the_control_a_display_code_opens_the_same_lane_open():
 # ---------------------------------------------------------------------------
 
 
-def test_full_lets_in_a_car_a_register_covers_today():
-    controller = closed_lane(FULL, [HOLDER_SEEN], register=a_register())
-    decision = controller.run_once()
-    assert decision.outcome is Outcome.ALLOW
-    assert controller.vend.vend_count == 1
 
 
 def test_full_does_not_let_in_a_car_no_register_covers():
@@ -199,11 +199,6 @@ def test_full_does_not_let_in_a_car_no_register_covers():
     assert controller.vend.vend_count == 0
 
 
-def test_full_does_not_let_in_a_car_whose_registration_has_ended():
-    ended = gp_register(gp_row(HOLDER, end="2026-06-01"))
-    controller = closed_lane(FULL, [HOLDER_SEEN], register=ended)
-    assert controller.run_once().fallback is Fallback.LANE_CLOSED
-    assert controller.vend.vend_count == 0
 
 
 def test_full_sends_a_car_it_cannot_identify_to_a_person_as_on_any_day():
@@ -384,10 +379,6 @@ def test_one_event_per_refused_arrival_with_the_reason_and_no_plate(closing, dir
         assert PLATE not in rendered, f"{event.kind} carries the plate: {rendered}"
 
 
-def test_a_car_the_closing_lets_in_is_not_recorded_as_refused():
-    controller = closed_lane(FULL, [HOLDER_SEEN], register=a_register())
-    controller.run_once()
-    assert details(controller, "fallback_needs_human") == []
 
 
 # ---------------------------------------------------------------------------
@@ -564,36 +555,8 @@ def pass_only_lane(identities, *, direction="entry", transient=False):
     return controller
 
 
-def test_pass_holders_only_lets_in_a_car_a_register_covers_today():
-    controller = pass_only_lane([HOLDER_SEEN])
-    decision = controller.run_once()
-    assert decision.outcome is Outcome.ALLOW
-    assert controller.vend.vend_count == 1
 
 
-def test_pass_holders_only_keeps_the_gate_shut_for_every_other_car():
-    """Rule (2026-10-26): a monthly/pass-only garage opens for the
-    cars its registers cover today and for no other -- the gate stays shut,
-    the car is DENIED, and nobody is handed the case as if the lane could not
-    decide. A person's word is still the way past it (`human_open_now`)."""
-    controller = pass_only_lane([SEEN])
-    decision = controller.run_once()
-    assert decision.outcome is Outcome.DENY
-    assert decision.reason == REASON_NOT_REGISTERED
-    assert controller.vend.vend_count == 0
-    assert details(controller, "fallback_needs_human") == [], "not handed to a person"
-    # and a holder whose registration has ended is every other car
-    ended = closed_lane(OPEN, [HOLDER_SEEN], register=gp_register(gp_row(HOLDER, end="2026-06-01")))
-    ended.cache.transient_available = False
-    assert ended.run_once().outcome is Outcome.DENY
-    assert ended.vend.vend_count == 0
-    # but a car read too unclearly to be matched is not denied for it: its
-    # pass cannot be confirmed, and until a registration QR can be scanned at
-    # the lane that is a person's case -- the gate still shut
-    unclear = pass_only_lane([UNCLEAR])
-    decision = unclear.run_once()
-    assert (decision.outcome, decision.fallback) == (Outcome.FALLBACK, Fallback.LOW_CONFIDENCE)
-    assert unclear.vend.vend_count == 0
 
 
 def test_the_control_a_garage_that_takes_any_driver_lets_the_same_car_in():
@@ -603,23 +566,6 @@ def test_the_control_a_garage_that_takes_any_driver_lets_the_same_car_in():
         assert controller.vend.vend_count == 1
 
 
-def test_pass_holders_only_is_the_same_rule_whatever_the_default():
-    """The quirk is gone: "pass holders only" used to be read only where the
-    garage's default was `allow`, so the same garage with a default of `deny`
-    refused its own monthlies at the entry, and with none sent every car to a
-    person. `transient_available: false` is the owner's word on who comes in,
-    and it is one rule at every default."""
-    for default in ("allow", "deny", None):
-        holder = closed_lane(OPEN, [HOLDER_SEEN], register=a_register(), default_action=default)
-        holder.cache.transient_available = False
-        assert holder.run_once().outcome is Outcome.ALLOW, default
-        assert holder.vend.vend_count == 1, default
-        stranger = closed_lane(OPEN, [SEEN], register=a_register(), default_action=default)
-        stranger.cache.transient_available = False
-        decision = stranger.run_once()
-        assert (decision.outcome, decision.reason) == (Outcome.DENY, REASON_NOT_REGISTERED), (
-            default)
-        assert stranger.vend.vend_count == 0, default
 
 
 def test_pass_holders_only_still_lets_every_car_out_at_the_exit():

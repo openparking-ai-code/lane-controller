@@ -9,18 +9,259 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .axis_io import (
+    ARMING_A,
+    ARMING_B,
+    AXIS_VAPIX,
+    BARRIER_CLOSING_LOOP,
+    CONFIRM_A,
+    CONFIRM_B,
+    DEACTIVATE,
+    GATE_BOX_KINDS,
+    INPUT_NAMES,
+    MAX_IO_PORT,
+    PULSE_MS_BOUNDS,
+)
+from .device_http import DeviceConfigRefused, device_http_url, refuse_credentials_in_url
+from .snapshot import DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_SNAPSHOT_TIMEOUT_S
+
+#: Keys that would carry a device credential BY VALUE. Refused by name in
+#: `[camera]`, `[[camera.more]]` and `[gate_box]`: the credential is a FILE.
+CREDENTIAL_VALUE_KEYS = frozenset({"user", "username", "password", "passwd", "pwd", "auth"})
+
+#: The smallest `max_snapshot_bytes` accepted: below it no camera picture fits.
+MIN_SNAPSHOT_BYTES = 1024
+
 
 @dataclass(frozen=True, slots=True)
 class CameraConfig:
     camera_id: str
     rtsp_url: str
     frames_per_read: int = 3
+    # THE SNAPSHOT DRIVER (`snapshot.py`). Unset, the camera seam is simulated
+    # and `serve` says so. Set, the lane GETs a JPEG from this address per
+    # frame, the password from `credentials_file` (one line `user:password`,
+    # 0600) in a header -- never in the address, which is refused at startup
+    # if it carries a user, a password or a query argument named like one.
+    snapshot_url: str | None = None
+    credentials_file: str | None = None
+    snapshot_timeout_s: float = DEFAULT_SNAPSHOT_TIMEOUT_S
+    max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES
+
+    def __post_init__(self) -> None:
+        where = f"[camera {self.camera_id!r}]"
+        if self.rtsp_url:
+            # NOT READ by anything in this package -- but a password in it is a
+            # password in this file, so it is refused like any other address.
+            refuse_credentials_in_url(self.rtsp_url, f"{where} rtsp_url")
+        if self.snapshot_url is None:
+            if self.credentials_file is not None:
+                raise DeviceConfigRefused(
+                    f"{where} names a credentials_file with no snapshot_url: a credential with "
+                    "nothing to present it to"
+                )
+            return
+        device_http_url(self.snapshot_url, f"{where} snapshot_url")
+        if not isinstance(self.credentials_file, str) or not self.credentials_file.strip():
+            raise DeviceConfigRefused(
+                f"{where} has a snapshot_url and no credentials_file. A snapshot route with no "
+                "credential is a camera anyone on that network can read, and the credential is "
+                "a FILE (one line, user:password, chmod 600)"
+            )
+        positive_finite(self.snapshot_timeout_s, f"{where} snapshot_timeout_s")
+        if (
+            isinstance(self.max_snapshot_bytes, bool)
+            or not isinstance(self.max_snapshot_bytes, int)
+            or self.max_snapshot_bytes < MIN_SNAPSHOT_BYTES
+        ):
+            raise DeviceConfigRefused(
+                f"{where} max_snapshot_bytes must be a whole number of bytes, at least "
+                f"{MIN_SNAPSHOT_BYTES}, got {self.max_snapshot_bytes!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
 class GateConfig:
     vend_pulse_ms: int = 500
     # There is no close setting. The barrier closes on its own closing loop.
+
+
+#: The published default for `[gate_box] poll_interval_s`: how often every
+#: input on the gate box is read. A PER-SITE SETTING AND AN ASSUMPTION. Drawn
+#: against the loops after the barrier: a car at 20 km/h takes about a quarter
+#: of a second to cross 1.5 m, so the pair has to be read several times in that
+#: to see which loop was first. Nothing here has measured a real unit's answer.
+DEFAULT_GATE_BOX_POLL_INTERVAL_S = 0.05
+#: Past this the readings are too far apart to see which confirmation loop a
+#: car reached first at an ordinary speed.
+MAX_GATE_BOX_POLL_INTERVAL_S = 0.5
+#: The published default for `[gate_box] read_timeout_s`: how long one input
+#: read may take before the inputs are UNKNOWN (and read clear). An assumption:
+#: a read on the lane's own network, drawn generously.
+DEFAULT_GATE_BOX_READ_TIMEOUT_S = 1.0
+#: The published default for `[gate_box] answer_margin_s`: how much longer than
+#: the pulse itself the driver waits for the unit to answer a pulse. An
+#: assumption: nothing has measured whether a unit answers at once or holds the
+#: connection for the length of the contact.
+DEFAULT_GATE_BOX_ANSWER_MARGIN_S = 2.0
+
+#: The keys `[gate_box]` takes. Anything else is refused by name: a misspelt
+#: key silently ignored is a setting that does nothing.
+GATE_BOX_KEYS = frozenset(
+    {
+        "kind",
+        "url",
+        "credentials_file",
+        "relay_port",
+        "poll_interval_s",
+        "read_timeout_s",
+        "answer_margin_s",
+        "inputs",
+    }
+)
+
+
+def _io_port(value, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_IO_PORT:
+        raise DeviceConfigRefused(
+            f"{where} must be a port number from 1 to {MAX_IO_PORT}, as labelled on the unit "
+            f"(Axis numbers its ports from ONE), got {value!r}"
+        )
+    return value
+
+
+def refuse_a_path_on_the_box(url: str) -> None:
+    """The gate box's `url` is the box's address and nothing more: the lane
+    adds the box's own paths. A path, query or fragment written here would be
+    sent with every read and every pulse, to whatever it names. The address is
+    not repeated in the refusal."""
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise DeviceConfigRefused(
+            "[gate_box] url must be the box's address only, such as http://192.0.2.20 or "
+            "http://192.0.2.20:8080: no path, query or # part. The lane adds the box's own "
+            "paths"
+        )
+
+@dataclass(frozen=True, slots=True)
+class GateBoxConfig:
+    """The lane's network I/O relay module (`axis_io.py`): its address, its
+    credential FILE, the relay wired to the barrier's open input, and which
+    input carries which wire. Every port is DECLARED: read it off the unit's
+    own I/O page, because an off-by-one here is a relay that pulses the wrong
+    thing or a loop that is never seen."""
+
+    url: str
+    credentials_file: str
+    relay_port: int
+    #: (input name, port) pairs, one per wired input.
+    inputs: tuple[tuple[str, int], ...]
+    kind: str = AXIS_VAPIX
+    poll_interval_s: float = DEFAULT_GATE_BOX_POLL_INTERVAL_S
+    read_timeout_s: float = DEFAULT_GATE_BOX_READ_TIMEOUT_S
+    answer_margin_s: float = DEFAULT_GATE_BOX_ANSWER_MARGIN_S
+
+    def __post_init__(self) -> None:
+        if self.kind not in GATE_BOX_KINDS:
+            raise DeviceConfigRefused(
+                f"[gate_box] kind is {self.kind!r} and this build drives "
+                f"{', '.join(repr(k) for k in GATE_BOX_KINDS)} only. A Modbus module is another "
+                "driver, not written yet: a kind written without a device to try it against "
+                "would be an untested path wearing the name of a tested one"
+            )
+        device_http_url(self.url, "[gate_box] url")
+        refuse_a_path_on_the_box(self.url)
+        if not isinstance(self.credentials_file, str) or not self.credentials_file.strip():
+            raise DeviceConfigRefused(
+                "[gate_box] has no credentials_file. The unit's user:password opens a barrier: "
+                "it is a FILE (one line, chmod 600), never a value here"
+            )
+        _io_port(self.relay_port, "[gate_box] relay_port")
+        seen: dict[int, str] = {self.relay_port: "relay_port"}
+        names: set[str] = set()
+        for name, port in self.inputs:
+            if name not in INPUT_NAMES:
+                raise DeviceConfigRefused(
+                    f"[gate_box.inputs] {name!r} is not an input this lane reads. The inputs are "
+                    f"{', '.join(INPUT_NAMES)}"
+                )
+            if name in names:
+                raise DeviceConfigRefused(f"[gate_box.inputs] declares {name} twice")
+            names.add(name)
+            _io_port(port, f"[gate_box.inputs] {name}")
+            if port in seen:
+                raise DeviceConfigRefused(
+                    f"[gate_box.inputs] {name} is on port {port}, which is already "
+                    f"{seen[port]}. One wire, one port: two roles on one port would read one "
+                    "loop as two, or a relay as a loop"
+                )
+            seen[port] = name
+        for name in ("poll_interval_s", "read_timeout_s", "answer_margin_s"):
+            positive_finite(getattr(self, name), f"[gate_box] {name}")
+        if self.poll_interval_s > MAX_GATE_BOX_POLL_INTERVAL_S:
+            raise DeviceConfigRefused(
+                f"[gate_box] poll_interval_s is {self.poll_interval_s!r}; past "
+                f"{MAX_GATE_BOX_POLL_INTERVAL_S}s the readings are too far apart to see which "
+                "confirmation loop a car reached first"
+            )
+
+    def input_map(self) -> dict[str, int]:
+        return dict(self.inputs)
+
+
+def gate_box_geometry_fault(box: GateBoxConfig, loops, vend_pulse_ms) -> str | None:
+    """Why this gate box's inputs do not match the declared `[loops]`, or None.
+
+    THE RULE: every loop `[loops]` declares has its input, and no loop it does
+    not declare does -- a wire the lane would read as a loop it does not have,
+    or a loop it has and would never see, is refused before anything starts.
+    `barrier_closing_loop` is REQUIRED with one closing loop (it IS the closing
+    loop) and optional otherwise; `key_switch` is optional. Both of those are
+    read and logged.
+    """
+    have = box.input_map()
+
+    def need(name: str, wanted: bool, why: str) -> str | None:
+        if wanted and name not in have:
+            return f"[gate_box.inputs] does not declare {name}, and {why}"
+        if not wanted and name in have:
+            return f"[gate_box.inputs] declares {name}, and {why}"
+        return None
+
+    checks = (
+        need(ARMING_A, True, "every lane has a first arming loop"),
+        need(
+            ARMING_B,
+            loops.arming_loops == 2,
+            f"[loops] arming_loops = {loops.arming_loops}",
+        ),
+        need(
+            DEACTIVATE,
+            loops.deactivate_loops == 1,
+            f"[loops] deactivate_loops = {loops.deactivate_loops}",
+        ),
+        need(CONFIRM_A, loops.closing_loops == 2, f"[loops] closing_loops = {loops.closing_loops}"),
+        need(CONFIRM_B, loops.closing_loops == 2, f"[loops] closing_loops = {loops.closing_loops}"),
+    )
+    for fault in checks:
+        if fault:
+            return fault
+    if loops.closing_loops == 1 and BARRIER_CLOSING_LOOP not in have:
+        return (
+            "[gate_box.inputs] does not declare barrier_closing_loop, and [loops] closing_loops "
+            "= 1 reads the barrier's own closing loop through its detector's second output"
+        )
+    if (
+        isinstance(vend_pulse_ms, bool)
+        or not isinstance(vend_pulse_ms, int)
+        or not PULSE_MS_BOUNDS[0] <= vend_pulse_ms <= PULSE_MS_BOUNDS[1]
+    ):
+        return (
+            f"[gate] vend_pulse_ms is {vend_pulse_ms!r}; with a gate box it must be a whole "
+            f"number of milliseconds from {PULSE_MS_BOUNDS[0]} to {PULSE_MS_BOUNDS[1]}: the "
+            "barrier maker's figure for its open input"
+        )
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +561,12 @@ DEFAULT_IDENTITY_HEALTH_TIMEOUT_S = 1.0
 #: the same thing.
 DEFAULT_COMPLETION_MAX_AGE_S = 120.0
 
+#: How old the lane's copy of the open stays may be for an entry to refuse a car
+#: as still LISTED AS PARKED (the offline copy rule): past it,
+#: nothing is refused on that ground. An engineering choice -- the stays are
+#: refreshed every few seconds online -- and a per-site setting.
+DEFAULT_LISTED_AS_PARKED_COPY_MAX_AGE_S = 900.0
+
 #: The published default for `LaneConfig.settle_grace_s`: how long PAST the
 #: confirmation window the assisted vend waits for its loop driver to return
 #: before it stops waiting and says so.
@@ -511,6 +758,18 @@ class LaneConfig:
     # How long past the confirmation window the assisted vend waits for its loop
     # driver. A per-site setting: see DEFAULT_SETTLE_GRACE_S above.
     settle_grace_s: float = DEFAULT_SETTLE_GRACE_S
+    # Whether an ENTRY refuses a car still listed as parked: an open stay in
+    # the lane's copy whose plate and whose look are this car's. Off by
+    # default. A car with no look read, a stay with no entry
+    # look, or a copy older than `listed_as_parked_copy_max_age_s` refuses
+    # nothing on this ground.
+    listed_as_parked_check: bool = False
+    listed_as_parked_copy_max_age_s: float = DEFAULT_LISTED_AS_PARKED_COPY_MAX_AGE_S
+    # Whether this lane records a car that LEFT WITH NOTHING PAID (`left_unpaid`):
+    # an exit crossed with nothing pending, or a car that left while its
+    # exit case still waited. Off by default: the lane then logs the first and
+    # records only `fallback_needs_human` for the second, as before.
+    left_unpaid_events: bool = False
     # How long an arming loop may read occupied before `arming_loop_stuck_occupied`
     # is `active`. A per-site setting: see DEFAULT_ARMING_LOOP_MAX_OCCUPIED_S above.
     arming_loop_max_occupied_s: float = DEFAULT_ARMING_LOOP_MAX_OCCUPIED_S
@@ -520,8 +779,34 @@ class LaneConfig:
     # this lane refuses no car as banned, and says so at start.
     banned_match_structure: float | None = None
     banned_match_colour: float | None = None
+    # THE LANE'S OTHER CAMERAS, after `camera`: each read by the same snapshot
+    # driver, a frame from every camera per arrival (`snapshot.py`). Empty: one
+    # camera, as always.
+    more_cameras: tuple[CameraConfig, ...] = ()
+    # THE GATE BOX (`axis_io.py`): the network I/O relay module that carries
+    # this lane's loop inputs and its vend relay. None: those seams are
+    # simulated, and `serve` says so.
+    gate_box: GateBoxConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.more_cameras:
+            if self.camera.snapshot_url is None:
+                raise DeviceConfigRefused(
+                    "[[camera.more]] names further cameras, but [camera] has no snapshot_url: "
+                    "every camera of a lane is read the same way"
+                )
+            ids = [self.camera.camera_id] + [c.camera_id for c in self.more_cameras]
+            if len(set(ids)) != len(ids):
+                raise DeviceConfigRefused(f"two cameras of this lane share an id: {ids}")
+            for extra in self.more_cameras:
+                if extra.snapshot_url is None:
+                    raise DeviceConfigRefused(
+                        f"[[camera.more]] {extra.camera_id!r} has no snapshot_url"
+                    )
+        if self.gate_box is not None:
+            fault = gate_box_geometry_fault(self.gate_box, self.loops, self.gate.vend_pulse_ms)
+            if fault:
+                raise DeviceConfigRefused(fault)
         if self.direction not in ("entry", "exit"):
             raise ValueError(f"direction must be 'entry' or 'exit', got {self.direction!r}")
         if self.server_url:
@@ -563,6 +848,7 @@ class LaneConfig:
             "identity_health_timeout_s",
             "completion_max_age_s",
             "settle_grace_s",
+            "listed_as_parked_copy_max_age_s",
             "arming_loop_max_occupied_s",
             "rules_refresh_seconds",
             "stays_refresh_seconds",
@@ -633,17 +919,24 @@ class LaneConfig:
                 lane.get("completion_max_age_s", DEFAULT_COMPLETION_MAX_AGE_S)
             ),
             settle_grace_s=float(lane.get("settle_grace_s", DEFAULT_SETTLE_GRACE_S)),
+            listed_as_parked_check=_strict_bool(
+                lane.get("listed_as_parked_check", False), "listed_as_parked_check"
+            ),
+            listed_as_parked_copy_max_age_s=float(lane.get(
+                "listed_as_parked_copy_max_age_s", DEFAULT_LISTED_AS_PARKED_COPY_MAX_AGE_S
+            )),
+            left_unpaid_events=_strict_bool(
+                lane.get("left_unpaid_events", False), "left_unpaid_events"
+            ),
             arming_loop_max_occupied_s=float(
                 lane.get("arming_loop_max_occupied_s", DEFAULT_ARMING_LOOP_MAX_OCCUPIED_S)
             ),
             banned_match_structure=_optional_float(lane.get("banned_match_structure")),
             banned_match_colour=_optional_float(lane.get("banned_match_colour")),
-            camera=CameraConfig(
-                camera_id=camera.get("id", "cam-1"),
-                rtsp_url=camera.get("rtsp_url", ""),
-                frames_per_read=int(camera.get("frames_per_read", 3)),
-            ),
-            gate=GateConfig(vend_pulse_ms=int(gate.get("vend_pulse_ms", 500))),
+            camera=_camera(camera, camera.get("id", "cam-1"), "[camera]"),
+            more_cameras=_more_cameras(camera.get("more", [])),
+            gate=GateConfig(vend_pulse_ms=_vend_pulse_ms(gate, raw.get("gate_box"))),
+            gate_box=_gate_box(raw.get("gate_box")),
             loops=LoopConfig(
                 arming_loops=int(loops["arming_loops"]),
                 arming_spacing_m=float(loops["arming_spacing_m"]),
@@ -655,6 +948,100 @@ class LaneConfig:
                 longest_vehicle_tail_m=float(loops["longest_vehicle_tail_m"]),
             ),
         )
+
+
+def _refuse_credential_values(table: dict, where: str) -> None:
+    for key in table:
+        if key.lower() in CREDENTIAL_VALUE_KEYS:
+            raise DeviceConfigRefused(
+                f"{where} {key} would hold a device credential as a value. Write "
+                "credentials_file with the path to a file holding user:password (chmod 600): a "
+                "value here is a credential in this file and in every backup of it"
+            )
+
+
+def _camera(table: dict, camera_id, where: str) -> CameraConfig:
+    if not isinstance(table, dict):
+        raise DeviceConfigRefused(f"{where} must be a table")
+    _refuse_credential_values(table, where)
+    return CameraConfig(
+        camera_id=camera_id,
+        rtsp_url=table.get("rtsp_url", ""),
+        frames_per_read=int(table.get("frames_per_read", 3)),
+        snapshot_url=table.get("snapshot_url"),
+        credentials_file=table.get("credentials_file"),
+        snapshot_timeout_s=table.get("snapshot_timeout_s", DEFAULT_SNAPSHOT_TIMEOUT_S),
+        max_snapshot_bytes=table.get("max_snapshot_bytes", DEFAULT_MAX_SNAPSHOT_BYTES),
+    )
+
+
+def _more_cameras(raw) -> tuple[CameraConfig, ...]:
+    if not isinstance(raw, list):
+        raise DeviceConfigRefused("[[camera.more]] must be an array of tables")
+    cameras = []
+    for index, table in enumerate(raw):
+        where = f"[[camera.more]] #{index + 1}"
+        if not isinstance(table, dict) or not isinstance(table.get("id"), str):
+            raise DeviceConfigRefused(f"{where} must be a table with an id")
+        cameras.append(_camera(table, table["id"], where))
+    return tuple(cameras)
+
+
+def _vend_pulse_ms(gate: dict, gate_box) -> int:
+    """`[gate] vend_pulse_ms`. With a gate box it is DECLARED, never defaulted:
+    how long the contact must close is the barrier's specification, and a
+    number this package chose would be a guess about somebody else's
+    equipment, now on a real relay."""
+    if gate_box is not None and "vend_pulse_ms" not in gate:
+        raise DeviceConfigRefused(
+            "[gate_box] is declared and [gate] does not declare vend_pulse_ms. With a real relay "
+            "the pulse is the barrier maker's figure for its open input, declared here"
+        )
+    value = gate.get("vend_pulse_ms", 500)
+    if gate_box is not None:
+        return value  # bounds and type are checked with the gate box
+    return int(value)
+
+
+def _gate_box(raw) -> GateBoxConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise DeviceConfigRefused("[gate_box] must be a table")
+    _refuse_credential_values(raw, "[gate_box]")
+    unknown = sorted(set(raw) - GATE_BOX_KEYS)
+    if unknown:
+        raise DeviceConfigRefused(
+            f"[gate_box] does not take {', '.join(unknown)}. Its keys are "
+            f"{', '.join(sorted(GATE_BOX_KEYS))}"
+        )
+    inputs = raw.get("inputs")
+    if not isinstance(inputs, dict) or not inputs:
+        raise DeviceConfigRefused(
+            "[gate_box.inputs] is missing: each wired input, by role, with the port it is on"
+        )
+    if "relay_port" not in raw:
+        raise DeviceConfigRefused(
+            "[gate_box] does not declare relay_port: the port of the relay wired to the "
+            "barrier's open input, as the unit's own I/O page numbers it. There is no default"
+        )
+    return GateBoxConfig(
+        kind=raw.get("kind", AXIS_VAPIX),
+        url=raw.get("url"),
+        credentials_file=raw.get("credentials_file"),
+        relay_port=raw["relay_port"],
+        inputs=tuple(inputs.items()),
+        poll_interval_s=raw.get("poll_interval_s", DEFAULT_GATE_BOX_POLL_INTERVAL_S),
+        read_timeout_s=raw.get("read_timeout_s", DEFAULT_GATE_BOX_READ_TIMEOUT_S),
+        answer_margin_s=raw.get("answer_margin_s", DEFAULT_GATE_BOX_ANSWER_MARGIN_S),
+    )
+
+
+def _strict_bool(value, name: str) -> bool:
+    """A TOML boolean, and nothing that only looks like one: "false" is a string."""
+    if not isinstance(value, bool):
+        raise ValueError(f"[lane] {name} must be true or false, got {value!r}")
+    return value
 
 
 def _optional_float(value) -> float | None:

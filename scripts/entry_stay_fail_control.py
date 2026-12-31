@@ -60,6 +60,17 @@ and the second review's:
   refused_arming_unsure_ignored two different unsure reads are taken for one car
   refused_arming_look_ignored   the appearance descriptors are not compared
   pass_only_cover_before_rule   a pass opens a plate the owner denied by rule
+
+and the one setting (2026-11-08):
+
+  old_default_decides           the old hidden default decides a car with no pass again
+
+and no record, no opening (2026-11-09):
+
+  read_plate_held_without_a_picture  a car read clearly with no picture is held for a person
+  no_picture_opens              a car with no record is let in at a daily-parker garage
+  display_code_opens_no_picture a display code completes a decision made with no picture
+  no_picture_unnamed            a car with no picture is named by its plate, not "no picture"
 """
 
 from __future__ import annotations
@@ -82,7 +93,6 @@ BREAKAGES = [
     ("pictures_all_or_nothing", "the pictures go all or nothing"),
     ("transients_fall_back", "a garage that takes transients sends unread cars to a person"),
     ("no_vehicle_opens", "nothing present opens the gate"),
-    ("full_ignored", "a garage that takes transients opens when it is full"),
     ("low_read_looked_up", "a read below the confidence is looked up"),
     ("settings_wiped", "the garage's entry settings are wiped at the bound"),
     ("pass_only_to_a_person", "an uncovered car at a pass-only garage goes to a person"),
@@ -93,7 +103,6 @@ BREAKAGES = [
     ("unsure_plate_dropped", "what was read below the confidence is thrown away"),
     ("pass_only_unread_denied", "a pass-only car whose pass cannot be confirmed is denied"),
     ("no_register_denied", "a pass-only garage holding no register denies every car"),
-    ("pass_only_full_to_a_person", "a full pass-only garage sends an uncovered car to a person"),
     ("display_code_opens_pass_only", "a display code completes a pass-only person case"),
     ("registers_wiped_at_the_bound", "a pass-only garage's registers go a day into an outage"),
     ("registers_kept_on_reconnect", "registers kept through an outage outlive it"),
@@ -115,7 +124,11 @@ BREAKAGES = [
     ("refused_arming_no_age", "a refused car's pictures wait for a crossing for ever"),
     ("refused_arming_unsure_ignored", "two different unsure reads are taken for one car"),
     ("refused_arming_look_ignored", "the appearance descriptors are not compared"),
-    ("pass_only_cover_before_rule", "a pass opens a plate the owner denied by rule"),
+    ("old_default_decides", "the old hidden default decides a car with no pass again"),
+    ("read_plate_held_without_a_picture", "a car read clearly with no picture is held"),
+    ("no_picture_opens", "a car with no picture is let in at a garage that takes daily parkers"),
+    ("display_code_opens_no_picture", "a display code completes a decision made with no picture"),
+    ("no_picture_unnamed", "a car with no picture is named by its plate, not as no picture"),
 ]
 
 

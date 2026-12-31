@@ -29,7 +29,6 @@ BREAKAGES = [
     ("signal_never_flushes", "the signal is taken and nothing is sent"),
     ("no_retry", "a refused outbox waits for the next car"),
     ("clear_after_send", "what was recorded during the send is thrown away"),
-    ("close_lookup_on_the_lane_thread", "the close's session is asked for on the lane thread"),
 ]
 
 

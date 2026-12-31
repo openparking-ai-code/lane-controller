@@ -42,7 +42,7 @@ it and nothing in this package can charge at all.
 **Every state with no payment clears the reader** -- covered, a priced stay of
 zero, the engine's refusal, a stay the lane could not price here, a record this
 module cannot read. The barrier display is what tells the driver which of
-those it is (`gate-agent`'s fee frame); a reader holding the previous car's
+those it is (its fee frame); a reader holding the previous car's
 cart would be telling them something false.
 
 **WHAT IS NOT HERE.** No HTTP client, no Stripe library, no key and no reader

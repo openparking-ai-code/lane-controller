@@ -152,6 +152,27 @@ class Picture:
     # The lane's own id for the picture, so a resend after a timeout is the
     # same picture on the platform.
     picture_ref: str = field(default_factory=lambda: str(uuid.uuid4()))
+    #: Which end of the car the camera saw: "front", "back", or None
+    #: when the lane does not know. A lane has one camera today, and it names
+    #: no side, so every picture says None until a second camera is fitted.
+    side: str | None = None
+
+
+def picture_listing(picture: Picture) -> dict:
+    """How an event names one of its pictures: by the lane's own ref, when it
+    was taken, and which end of the car (`side`, None: not known)."""
+    return {
+        "picture_ref": picture.picture_ref,
+        "taken_at": to_iso_at(picture.taken_at),
+        "side": picture.side,
+    }
+
+
+def to_iso_at(at: float) -> str:
+    from datetime import UTC, datetime
+
+    # The same text as `sync.to_iso`, which the picture route sends.
+    return datetime.fromtimestamp(at, tz=UTC).isoformat()
 
 
 class EventTransport(Protocol):
@@ -162,8 +183,11 @@ class EventTransport(Protocol):
         ...
 
 
-#: Kinds that move money. These are never dropped to make room.
-SESSION_KINDS = frozenset({"session_open", "session_close"})
+#: Kinds that move money. These are never dropped to make room. `left_unpaid`
+#: is one of them: a car that left owing, with its plate if read --
+#: so, like a stay's open, it goes to the platform on its own route and never
+#: onto the read window (`_history`).
+SESSION_KINDS = frozenset({"session_open", "session_close", "left_unpaid", "listed_as_parked"})
 
 #: How many LOG events go to the platform in one send, at most. The platform
 #: refuses a body over 1 MB with a 413, and an outage's worth of log events
@@ -284,7 +308,13 @@ class EventQueue:
             return sorted([*self._sessions, *self._log], key=lambda e: e.at)
 
     def record(self, kind: str, lane_id: str, **detail: Any) -> LaneEvent:
-        event = LaneEvent(kind=kind, lane_id=lane_id, at=time.time(), detail=detail)
+        return self.record_as(str(uuid.uuid4()), kind, lane_id, **detail)
+
+    def record_as(self, event_id: str, kind: str, lane_id: str, **detail: Any) -> LaneEvent:
+        """`record`, under an event id chosen before: an event that names its
+        own pictures needs the id they were queued under."""
+        event = LaneEvent(kind=kind, lane_id=lane_id, at=time.time(), detail=detail,
+                          event_id=event_id)
         if kind in SESSION_KINDS:
             self._keep(event)
         with self._state:
@@ -298,6 +328,11 @@ class EventQueue:
                 self.dropped += 1
             self._log.append(event)
             return event
+
+    def is_pending(self, event_id: str) -> bool:
+        """Whether an outbox item under this event id is still queued."""
+        with self._state:
+            return any(event.event_id == event_id for event in self._sessions)
 
     @property
     def pending_sessions(self) -> int:
@@ -337,13 +372,18 @@ class EventQueue:
             for part in _parts(batch):
                 if not self._transport.send(part):
                     break  # keep this part and everything after it; try again next time
-                self._remove(part)
-                settled += len(part)
+                held = getattr(self._transport, "held_back", None)
+                kept, on_disk = held() if held is not None else (set(), set())
+                done = [event for event in part if event.event_id not in kept]
+                if done:
+                    self._remove(done, keep_on_disk=on_disk)
+                settled += len(done)
             return settled
 
-    def _remove(self, part: list[LaneEvent]) -> None:
+    def _remove(self, part: list[LaneEvent], keep_on_disk: set[str] = frozenset()) -> None:
         """Take one sent part out of its deque, and a session action out of the
-        store too. A part is all session actions or all log events."""
+        store too -- except those the transport keeps on disk for the next
+        start (`keep_on_disk`). A part is all session actions or all log events."""
         sent = {id(event) for event in part}
         queue = self._sessions if part[0].kind in SESSION_KINDS else self._log
         with self._state:
@@ -351,7 +391,7 @@ class EventQueue:
             queue.clear()
             queue.extend(kept)
         if self._store is not None and queue is self._sessions:
-            ids = [event.event_id for event in part]
+            ids = [event.event_id for event in part if event.event_id not in keep_on_disk]
             # On the disk thread, after the write of the same action: one queue,
             # in order, so a removal can never land before the add it undoes.
             self._disk.submit(lambda: self._store_remove(ids))
@@ -402,11 +442,34 @@ class EventQueue:
         except Exception:  # noqa: BLE001 -- a disk that fails never costs the lane
             log.exception("a pending payment cancel could not be written to the outbox file")
 
+    def written_so_far(self, timeout: float) -> bool:
+        """Wait, at most `timeout`, until the disk thread has run everything
+        handed to it up to now -- and nothing handed in after. True at once
+        with no store; False when the disk did not get there in time, and the
+        caller goes on without it."""
+        if self._disk is None:
+            return True
+        answered, _ = self._disk.call(lambda: None, timeout)
+        return answered
+
     def wait_written(self, timeout: float = DISK_WAIT_S) -> bool:
         """Wait, at most `timeout`, for the disk thread to write what it was
         handed. True at once with no store. For a drain and for `serve` on its
         way out -- never for the lane thread."""
         return self._disk is None or self._disk.wait_idle(timeout)
+
+    def queue_pictures_listed(self, event_id: str, frames, side: str | None = None) -> list[dict]:
+        """`queue_pictures`, answering WHICH pictures were queued, as an event
+        names them: `[{picture_ref, taken_at, side}]`. The event that lists
+        them goes on its own route; the pictures go on theirs, as always."""
+        pictures = [
+            Picture(event_id=event_id, taken_at=frame.captured_at, image_bytes=frame.image_bytes,
+                    side=side)
+            for frame in frames
+            if frame.image_bytes
+        ]
+        self._queue_these(pictures)
+        return [picture_listing(p) for p in pictures]
 
     def queue_pictures(self, event_id: str, frames) -> int:
         """Keep these frames as pictures of the entry record `event_id`.
@@ -423,6 +486,9 @@ class EventQueue:
             for frame in frames
             if frame.image_bytes
         ]
+        return self._queue_these(pictures)
+
+    def _queue_these(self, pictures: list) -> int:
         if self._store is None:
             with self._state:
                 for picture in pictures:

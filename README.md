@@ -32,9 +32,19 @@ confidence kept beside it (`unsure_plate` and its confidence: never the plate,
 never looked up, never matched to a pass). **Until the exit can match an exit
 to an unread stay (a later phase), an unread stay has no way to end**: a car
 counts as inside from its entry to its exit, with no age-out. **A garage that takes transients opens
-for every car** (`transient_available: true`): a plate read low, no plate, an
+for every car it has a record of** (`transient_available: true`): a plate read low, no plate, an
 unknown car, an engine that did not answer and rules past their age all open,
-and the stay carries what was seen. Only the garage full (`closed: full`, which
+and the stay carries what was seen. **No record, no opening (2026-11-09):** a car
+is known by the combination --
+its pictures, colour, shape and plate -- and a plate read at the lane's
+confidence is part of that record (not yet decided). So a car read clearly with **no picture**
+is not held: it follows the ordinary rules, and its stay says no picture was
+taken. A car the lane holds **no record of at all** -- no picture, and no
+plate read at its confidence -- does not open by itself: the decision is
+`fallback` / `no_picture`, a person decides, no registration QR opens it and
+a display code does not complete it; only a person's word does. ("A picture"
+is what the lane knows when it decides -- a frame that is not empty; keeping
+it happens after, with the stay.) Besides that, only the garage full (`closed: full`, which
 still lets in a car a register covers), the owner's closing to everyone, a car
 on the banned list, an owner's rule against a plate, and nothing there keep the
 gate shut. **A monthly/pass-only garage** (`transient_available: false`) opens
@@ -202,8 +212,8 @@ past their configured age, the lane falls back rather than acting on pricing it
 no longer trusts.
 
 **And the exit decides at the barrier, from the cache, before the barrier
-moves.** At an exit lane a car the registers cover (a garage pass or a monthly
-agreement that stands on the garage's local day) leaves **covered**, no fee; a
+moves.** At an exit lane a car the attached coverage check covers (if one is
+attached; with none, no car is covered here) leaves **covered**, no fee; a
 transient whose entry the cache holds is **priced on the box** by the rate
 engine in-process — `rate_engine.contract.run_quote`, the one function behind
 the platform's `/v1/quote`, so the lane's number and the platform's are one
@@ -213,7 +223,7 @@ entered inside one stays interval, or during an outage — is said to be
 
 **The gate opens only when the exit is settled** (since
 2026-10-27). Covered, or priced at a fee of zero, the lane settles the car
-itself and opens with nothing on the network: `tests/test_exit_decision.py`
+itself and opens with nothing on the network: our test suite
 runs the real Vehicle ID service on loopback, counts every connection the turn
 makes up to the vend, and times it — a Mac number, a floor for a Jetson. Every
 other car is a **case** on the platform (`exit_case.py`): a fee above zero, no
@@ -238,7 +248,13 @@ is taken as paid, never as a failure, and opens nothing for a car already gone.
 **A cancel the platform did not confirm is never dropped**: one that could not
 reach the platform (or got a 5xx or a 429), or met a card being authorised, is
 asked again 1, 2, 4, 8 and 16 seconds later and then every 30 seconds until the
-platform confirms it (canceled, paid, or no payment to cancel). **Every ask,
+platform confirms it (canceled, paid, or no payment to cancel). **A `/pay`
+whose answer was lost counts as a fee on the reader**: before every `/pay` the
+case is marked "its fee may be on the reader", and the mark is in the outbox
+file before the request goes (the lane's thread waits at most a second for the
+disk), so every let-go of that case queues its cancel and a restart asks it too;
+the platform answers `no_payment` when there was nothing to cancel. A case let
+out once settled leaves no mark. **Every ask,
 the first included, runs on the outbox's drain thread, never the lane's**: the
 lane's thread only queues the cancel, and the pending cancels are kept
 in the outbox file, so a restart asks again. After five failed asks a person is
@@ -258,7 +274,12 @@ the cancel confirming ends the wait. The fee
 is offered to the reader again while it waits for a card, and a person is told
 after three attempts, or after five `reader_busy` answers in a row. An answer
 opens nothing unless it names the case and the car's own event. The driver's
-entry time must carry a timezone offset or the lane refuses it.
+entry time must carry a timezone offset or the lane refuses it. **What a driver
+types at the exit keypad is that driver's case's only**: the receipt phone and
+the entry time are drained and thrown away whenever a case ends -- let out,
+taken by a person, dropped -- and whenever a new car arrives, so a phone typed
+for one car never gets the next driver's receipt (`ExitDisplay.show_exit(None)`
+resets pending input in a display driver too).
 **The car's ID is empty in practice today:** the identity service does not yet
 fill the positioned plate characters, colour code or size, so a plate the lane
 cannot stand behind opens a case with no ID fields, every open stay of the
@@ -309,8 +330,8 @@ and on every refresh tick, and the file is replaced whole on every refresh so a
 plate that left the register is gone at the next read. **The garage's entry
 settings outlive it** -- whether it takes transients, its default, and this
 lane's closing -- because they name no car and no person and the entry is
-decided on them: a garage that takes transients still opens for every car two
-days into an outage, and a lane closed `full` stays closed. **And so do a
+decided on them: a garage that takes transients still opens for every car it
+has a record of two days into an outage, and a lane closed `full` stays closed. **And so do a
 pass-only garage's registers, while the platform cannot be reached** -- there
 they are the only way a car gets in -- until the first rules read that answers,
 which wipes them and holds only what it carries; **a platform that refuses this
@@ -318,7 +339,13 @@ lane outright** (401, 403, 404 on the rules read: a revoked token, a lane or
 garage gone) wipes them at once; and **a ceiling**, `[lane]
 pass_registers_offline_days` (7 by default) after the platform last confirmed
 them, wipes them even then -- in memory, on disk, and on a restart -- and a car
-whose pass cannot be confirmed goes to a person. **The directory must be
+whose pass cannot be confirmed goes to a person. **Each module's register has
+its own confirmed-at time**, set only when a rules read carries that register:
+a module the platform keeps answering but cannot read keeps its register for
+the same bound (`rules_max_age_seconds`, or at a pass-only garage the longer of
+that and `pass_registers_offline_days`) and then loses it, in memory and on
+disk; a module the platform says is not linked, or no longer carries, holds no
+register at once. **The directory must be
 the process's own** — a row in that file is `plate → allow`, and a line
 written by hand opens the barrier — so a path in a directory anyone else can
 write refuses to start, before the port opens, by the same rule Vehicle ID
@@ -329,7 +356,9 @@ lane never picks the most likely plate: confidence is checked *before* the
 plate is used to look anything up, so a low-confidence read cannot match a
 rule or a register by accident, and it never becomes a stay's plate --
 "unreadable" does. What the lane then DOES depends on the garage: at one that
-takes transients the car is let in and the stay records what was seen; at a
+takes transients the car is let in and the stay records what was seen (with
+no picture of the car either, there is no record of it and it goes to a
+person instead: `no_picture`); at a
 pass-only garage it goes to a person, whose pass the lane could not confirm;
 at a garage that has not said, it takes an
 explicit fallback path — the `Fallback` members in `decision.py` — each of
@@ -359,8 +388,9 @@ half-configured states by name — a `server_url` with no token, a token with no
 `server_url`. **The production loop runs beside the contract** (`runner.py`):
 one thread serves cars (`run_once`, for ever), one keeps the cache fresh on two
 cadences, and the seam table printed at start says, per seam, what is REAL and
-what is SIMULATED — this package ships no loop, camera or relay driver, and the
-line saying so is per seam rather than one word for all of them.
+what is SIMULATED — a seam is REAL only where the configuration names its
+device (the gate box and the cameras, below), and the line saying so is per
+seam rather than one word for all of them.
 
 **Four reads and one act.** Contract version 2 adds `POST /v1/lane/vend` — the
 assisted vend, and the only route here that changes anything. It completes a
@@ -393,12 +423,12 @@ neither on the path between a car arriving and a barrier opening.
 
 | | |
 |---|---|
-| `sync_rules()` | the SLOW cadence: `GET /lane/rules` — the garage's rate plans whole, its space class, each entitlement module's register (verbatim; a module the platform could not read is NOT replaced with nothing) and the full set of open stays with a cursor. On failure it keeps the cache it had — a failed request is not a reason to forget good rules. |
+| `sync_rules()` | the SLOW cadence: `GET /lane/rules` — the garage's rate plans whole, its space class, each entitlement module's register (verbatim; a module the platform could not read is NOT replaced with nothing -- for a bounded time: a register unconfirmed for longer than `rules_max_age_seconds`, at a pass-only garage the longer of that and `pass_registers_offline_days`, is dropped from memory and disk; a module the platform says is not linked, or leaves out, holds no register at once) and the full set of open stays with a cursor. On failure it keeps the cache it had — a failed request is not a reason to forget good rules. |
 | `sync_stays()` | the FAST cadence: `GET /lane/stays?since=<cursor>` — every stay opened or closed since, closed rows included so the exit lane drops a car that left, paged and followed at once. A refusal drops the cursor so the next read takes the full set. It also carries this lane's closing and the owner's board, so a closing acts within one fast interval. |
-| `decide()` at a closed lane | closed to everyone: no car opens by itself, `fallback` / `lane_closed`. Closed `full` at an entry: a car a register covers today (the exit's own lookup, `register_cover`) gets in, every other identified car is `lane_closed`. A person's word through `POST /v1/lane/vend` opens it; a display code does not. |
-| `decide()` and the garage's settings | **At an entry, what the garage takes decides** (`garage_admits`). `transient_available: true`: every car opens -- unread, unknown, engine down, rules stale -- except full (a register-covered car still opens), closed to everyone, banned, an owner's rule against the plate, or nothing there. `transient_available: false` (**pass holders only**), at ANY default: a car a register covers today opens, every other car read with confidence is `deny` (`REASON_NOT_REGISTERED`), full or not; a car whose pass cannot be confirmed (plate unread or unsure, no register held) is `fallback`, a person's case that a display code does not complete. Both, when not full, are refusals a **registration QR** may still open (`qr_may_open`; see below). An owner's ALLOW rule for a plate comes before the registers, as it always did, and is applied only from a trusted cache. A DENY rule comes before everything else at every entry, stated garage or not, is asked of the plate read at any confidence (`plate_seen`, `owner_denies`), so a car read below the confidence is never a way around it, and **wins whatever the cache's age** (the rule since 2026-10-30, replacing E3 for a deny: a ban is a ban, the gate fails shut and a person opens by hand); applied from rules past their age, the decision says so (`stale_deny: true` on the `decision` event, and in its reason). `true` with a default of `deny` is read as pass-only, the stricter reading. A payload without the field is the lane as it was: the default (`allow`, `deny`) and the fallback path. The default is an ENTRY rule: at an exit a car with no rule is let out, and `price_exit()` says covered, priced or not priceable here. Only a plate read at the lane's confidence is ever looked up, in a rule or a register (`plate_read`). |
+| `decide()` at a closed lane | closed to everyone: no car opens by itself, `fallback` / `lane_closed`. Closed `full` at an entry: a car a register covers today (the exit's own lookup, `register_cover`, but for a pass's exit terms -- directions, stated lanes, days and times -- which only the exit reads) gets in, every other identified car is `lane_closed`. A person's word through `POST /v1/lane/vend` opens it; a display code does not. |
+| `decide()` and the garage's settings | **At an entry, what the garage takes decides** (`garage_admits`). `transient_available: true`: every car the lane has a record of opens -- unread, unknown, engine down, rules stale -- except full (a register-covered car still opens), closed to everyone, banned, an owner's rule against the plate, or nothing there. A plate read at the lane's confidence is part of the record (not yet decided), so a car read clearly with no picture opens like any other. A car with **no record at all** (the arming read's frames hold no picture, and no plate was read at the lane's confidence) is `fallback` / `no_picture` after the closing was asked: a person's case that no registration QR opens and a display code does not complete (`vend.needs_a_person`). `transient_available: false` (**pass holders only**), at ANY default: a car a register covers today opens, every other car read with confidence is `deny` (`REASON_NOT_REGISTERED`), full or not; a car whose pass cannot be confirmed (plate unread or unsure, no register held) is `fallback`, a person's case that a display code does not complete. Both, when not full, are refusals a **registration QR** may still open (`qr_may_open`; see below). An owner's ALLOW rule for a plate comes before the registers, as it always did, and is applied only from a trusted cache. A DENY rule comes before everything else at every entry, stated garage or not, is asked of the plate read at any confidence (`plate_seen`, `owner_denies`), so a car read below the confidence is never a way around it, and **wins whatever the cache's age** (the rule since 2026-10-30, replacing E3 for a deny: a ban is a ban, the gate fails shut and a person opens by hand); applied from rules past their age, the decision says so (`stale_deny: true` on the `decision` event, and in its reason). **`transient_available` is the one setting** (2026-11-08): the garage's old `default_action` is no longer read to decide anything, so `true` is never turned into pass-only by it, and a payload or a cache on disk that still carries it is read without error and the value ignored. A payload without `transient_available` is the lane as it was, with a car that has no rule let in as the ordinary daily parker (what every garage's default, `allow`, did). At an exit a car with no rule is let out, and `price_exit()` says covered, priced or not priceable here. Only a plate read at the lane's confidence is ever looked up, in a rule or a register (`plate_read`). |
 | `board_items()` | the board on `GET /v1/lane/state`: the owner's messages in force on this lane's clock, then — when switched on — the price for 1, 2, 3 and 24 hours entering now, from `charge`, the same quote-and-tax call the exit charges with. |
-| `price_exit()` | the exit's local decision, from the cache alone: `covered`, `priced` (the engine in-process), `no_cached_entry`, or the engine's own refusal verbatim. Reads the registers with the garage's local day, and a monthly agreement's own days when its register carries them (start, pauses, the owner's block, the first day unpaid past grace); folds the plate and the registrar's identity to letters and digits, with O read as 0 and I as 1 because the plate reader outputs neither letter (an assumption, stated in `normalise_identity`). A stay whose close the lane records leaves its list, so a car that pulls forward again is not priced twice. |
+| `price_exit()` | the exit's local decision, from the cache alone: `covered` (by the attached coverage check, if any), `priced` (the engine in-process), `no_cached_entry`, or the engine's own refusal verbatim. Folds the plate and the registrar's identity to letters and digits, with O read as 0 and I as 1 because the plate reader outputs neither letter (an assumption, stated in `normalise_identity`). A stay whose close the lane records leaves its list, so a car that pulls forward again is not priced twice. |
 | `LaneRunner` | the production loop. The lane thread calls `run_once` for ever; the refresh thread runs the two cadences (`[lane] rules_refresh_seconds`, `stays_refresh_seconds`), the slow one first at start. A refresh that could not run is counted and said on `RunnerState`, never hidden; a turn that raises is logged and the loop goes round again. **The fast interval is the size of the class of cars that entered too recently to be priced at the barrier** — `config/lane.example.toml` says so where the number is set. **The outbox drains on a third thread**: the controller's `deliver()` is a signal under the runner, so the lane thread never waits on the network after the vend either — against a platform that black-holes, the client's timeout per queued action is the drain thread's cost, not the next car's; an outbox the platform refused is retried every `DRAIN_RETRY_S` without waiting for a car. A bare controller (the tests, the demo) drains inline, and `run_once` returns delivered. |
 | `EventQueue` | one outbox holding both the activity log and the session actions, so a lane that was offline replays what happened in the order it happened. Safe to record into from the lane thread while a drain is mid-send on another: a flush removes what it sent, never what was recorded meanwhile. **Session actions are never dropped**; only log events are, and a drop is counted. With `[lane] cache_path` the session actions and the pictures are also kept on disk until the platform has them (`durable.OutboxStore`), written by the outbox's own disk thread so the lane thread never waits on the disk. A flush goes part by part -- each session action, then the log in chunks of 200 -- and each part leaves as soon as it is delivered or refused; the first part the platform cannot be reached for stops the flush, and the next one starts there. |
 | `PlatformTransport` | delivers one part at a time. A part is all or nothing, because every platform endpoint it calls is idempotent. A log post over 256 KB, or one the platform answers 413, goes again in halves; only one event too large to post alone is refused for its size. |
@@ -559,7 +589,47 @@ python scripts/confirmation_fail_control.py  # breaks the confirmation, same req
 python scripts/contract_fail_control.py      # breaks the read contract, same requirement
 python scripts/deactivate_fail_control.py    # breaks the deactivate loop's hold, same requirement
 python scripts/entry_stay_fail_control.py    # breaks the owner's entry rule, same requirement
+python scripts/devices_fail_control.py       # breaks the gate box and camera drivers, same requirement
 ```
+
+## Device drivers
+
+Two, standard library only, each named in the configuration or not used at all
+(`config/lane.example.toml`):
+
+- **The gate box** (`axis_io.py`, `[gate_box]`): the network I/O relay module
+  in the lane's control panel, Axis A9210 class, through Axis's documented
+  `port.cgi`. It reads every declared input (the arming loops, the
+  confirmation pair, the deactivate loop, the barrier's own closing loop
+  through its detector's second output, the key switch) about twenty times a
+  second and gives the lane its `LoopInput`, `ClosingLoops` and `VendOutput`.
+  **A vend is one pulse of `vend_pulse_ms`, never a hold, and there is still no
+  close.** Every port is declared and must match `[loops]`, or the lane does
+  not start. A box that does not answer reads every input CLEAR — nothing arms,
+  nothing opens — and `vend_relay_fault` reads `active`; a pulse that did not
+  reach it raises, so no vend is recorded that did not happen. A pulse that
+  certainly did not happen gives the decision back -- a person's open, a
+  settled exit, or an automatic `allow` -- so a person can open once the fault
+  is fixed; one the box did not confirm keeps it, because the barrier may have
+  opened, and the vend route's `502` says so with the code `vend_unconfirmed`.
+  The box's own `Error: ...` answer and a 4xx are refusals before it acted; a
+  5xx is not, because the box may have acted before it failed. A pulse is held to `vend_pulse_ms` plus `answer_margin_s`
+  from the request to the last byte, and while one still waits for its answer
+  no second pulse is sent. `url` is the box's address only: a path, query or
+  `#` part is refused at startup. Digest only.
+- **The cameras** (`snapshot.py`, `[camera] snapshot_url`, `[[camera.more]]`):
+  one HTTP GET per frame (Axis: `/axis-cgi/jpg/image.cgi`), a frame from each
+  camera per arrival, held to `snapshot_timeout_s` from the request to the last
+  byte. A camera that fails costs that car its pictures, never an exception and
+  never an open, and `camera_feed_lost` reads `active`.
+
+For both, **a password is never in an address**: one that carries a user, a
+password or a query argument named like one is refused at startup. It comes
+from a file of one line, `user:password`, refused unless only its owner can
+read it, and goes in a header. No log line, error or `repr` carries it, and
+neither driver follows a redirect. The modules say what is measured and what is
+not; **no real unit has run either driver yet**, and the first bench run is
+[`docs/home-test-one-lane.md`](docs/home-test-one-lane.md).
 
 ## Vehicle ID
 
@@ -593,9 +663,9 @@ that real-plate accuracy is NOT MEASURED all live with the engine, where they
 travel with the thing they describe.
 
 **The second gate is CONFIGURATION, not a property of this code.** The platform
-serves `plate_rules: []` and the garage's `default_action`, whose column default
-is `allow`, so a lane is refusing nothing here until an operator has asked it
-to.
+serves `plate_rules: []` and the garage's `transient_available`: a garage that
+takes daily parkers, or has not said, refuses no car here until an operator has
+asked it to; a pass and monthly only garage keeps out a car no register covers.
 
 ## Reference hardware
 
@@ -605,11 +675,14 @@ None of it is required to run this package, and none of it has been purchased ye
 |---|---|
 | Controller | Seeed reComputer Industrial J3011 (Jetson Orin NX), in the gate housing |
 | Barrier | Q-SAQ, driven by a dry-contact vend relay |
+| Lane inputs and vend relay | A network I/O relay module in the lane's control panel, Axis A9210 class (seven inputs and one relay: exactly a full lane; an A9910 expansion module adds more). A Modbus TCP module (ADAM-6050 class) is the backup; it has no driver yet |
 | Detection | Inductive arming loops before the barrier, an optional deactivate loop before those, the barrier's own closing loop wired to the barrier, and two confirmation loops after it, crossed in order; or, as a fallback that does not see direction, the closing loop alone, read through its detector's second output |
 | Cameras — default | Reolink RLC-810A |
 | Cameras — upper tiers | Axis P1465-LE, Hanwha XNO-9082R |
+| Camera — bench | Axis M2036-LE, read by HTTP snapshot |
 
-RTSP and PoE are required for any camera.
+RTSP and PoE are required for any camera. The camera driver reads an HTTP
+snapshot route; a camera without one is not read by this package.
 
 Vehicle ID runs in its own process on the Jetson, beside this one; its
 repository is not public. The platform server is Node/Express/Postgres — see

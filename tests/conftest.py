@@ -1733,9 +1733,9 @@ def _break_the_store(monkeypatch):
 # ---------------------------------------------------------------------------
 # Deliberate breakage, for the exit-decision fail-control.
 #
-# scripts/exit_decision_fail_control.py sets BREAK_EXIT_DECISION and requires
-# tests/test_exit_decision.py to FAIL. An exit that has never been seen to
-# decide wrongly is not known to decide rightly.
+# The exit's fail-controls set BREAK_EXIT_DECISION and require the exit
+# suites to FAIL. An exit that has never been seen to decide wrongly is not
+# known to decide rightly.
 # ---------------------------------------------------------------------------
 
 
@@ -1749,27 +1749,7 @@ def _break_the_exit_decision(monkeypatch):
     from lane_controller import decision as decision_module
     from lane_controller import exit_pricing as pricing_module
 
-    if mode == "day_is_utc":
-        # The registers are read against UTC's day, not the garage's.
-        original = pricing_module.local_day
-
-        def utc_day(now, timezone):
-            return original(now, "UTC")[0], "UTC"
-
-        monkeypatch.setattr(pricing_module, "local_day", utc_day)
-
-    elif mode == "revoked_covers":
-        # A pass's state is not read: revoked and suspended cover.
-        original = pricing_module.row_covers
-
-        def state_blind(module, row, head, day):
-            if module == "garage_pass" and head:
-                head = {**head, "state": "active"}
-            return original(module, row, head, day)
-
-        monkeypatch.setattr(pricing_module, "row_covers", state_blind)
-
-    elif mode == "uncached_guessed":
+    if mode == "uncached_guessed":
         # A transient with no cached entry is priced as if it entered now.
         original = pricing_module.price_exit
 
@@ -1814,7 +1794,7 @@ def _break_the_exit_decision(monkeypatch):
 
     elif mode == "slow_identifier":
         # The identification service answers slower than the one-second bound.
-        # Applied by the stand-in service in tests/test_exit_decision.py itself.
+        # Applied by the stand-in identification service in the exit suite itself.
         pass
 
     elif mode == "o_and_i_not_folded":
@@ -1826,21 +1806,15 @@ def _break_the_exit_decision(monkeypatch):
             lambda text: "".join(ch for ch in text.upper() if ch.isalnum()),
         )
 
-    elif mode == "monthly_days_ignored":
-        # The register's days are not read: a monthly parker unpaid past
-        # grace, paused, not started or blocked leaves covered.
-        monkeypatch.setattr(pricing_module, "monthly_days_cover", lambda head, day: True)
-
     elif mode == "deny_at_the_exit":
-        # The garage's default "deny" is applied at the exit too: every car
-        # with no rule is refused there, pass holders and payers alike.
+        # A car with no rule is refused at the exit: pass holders and payers
+        # alike (the old garage default "deny" applied at the exit).
         original_decide = controller_module.decide
 
         def denying(identity, cache, **kwargs):
             decision = original_decide(identity, cache, **kwargs)
             if (
                 kwargs.get("direction") == "exit"
-                and cache.default_action == "deny"
                 and decision.should_vend
                 and cache.lookup(identity.plate or "") is None
             ):
@@ -2718,23 +2692,6 @@ def _break_the_closing(monkeypatch):
 
         monkeypatch.setattr(controller_module, "decide", taking_anyone)
 
-    elif mode == "pass_only_only_where_allow":
-        # 15: the old quirk back -- "pass holders only" read only where the
-        # garage's default is allow; a garage whose default is deny, or that
-        # has none, decides as if it had never said.
-        original_decide = controller_module.decide
-
-        def only_where_allow(identity, cache, **kwargs):
-            if cache.transient_available is not False or cache.default_action == "allow":
-                return original_decide(identity, cache, **kwargs)
-            said, cache.transient_available = cache.transient_available, None
-            try:
-                return original_decide(identity, cache, **kwargs)
-            finally:
-                cache.transient_available = said
-
-        monkeypatch.setattr(controller_module, "decide", only_where_allow)
-
     elif mode == "pass_only_to_a_person":
         # 15: a car no register covers at a pass-only garage handed to a
         # person, as the lane did before, instead of the gate kept shut.
@@ -3247,7 +3204,6 @@ def _break_the_entry_stay(monkeypatch):
 
         def wipe_everything(self, **kwargs):
             original(self, **kwargs)
-            self.default_action = None
             self.transient_available = None
             self.lane = dict(decision_module.OPEN_LANE)
             if self._store is not None:
@@ -3373,6 +3329,26 @@ def _break_the_entry_stay(monkeypatch):
         from lane_controller import vend as vend_module
 
         monkeypatch.setattr(vend_module, "person_only", lambda controller: False)
+
+    elif mode == "display_code_opens_no_picture":
+        # A display code completes a decision made with no picture of the car:
+        # the driver opens the lane alone, and no person decided.
+        from lane_controller import vend as vend_module
+
+        monkeypatch.setattr(vend_module, "needs_a_person", lambda controller: False)
+
+    elif mode == "no_picture_unnamed":
+        # A car with no record is named by its plate again, as an unidentified
+        # car is, and not by the picture that is missing.
+        original_entry = decision_module._decide_entry
+
+        def named_by_the_plate(*args, **kwargs):
+            decision = original_entry(*args, **kwargs)
+            if decision.fallback is decision_module.Fallback.NO_PICTURE:
+                return replace(decision, fallback=decision_module.Fallback.LOW_CONFIDENCE)
+            return decision
+
+        monkeypatch.setattr(decision_module, "_decide_entry", named_by_the_plate)
 
     elif mode == "registers_wiped_at_the_bound":
         # 4: a pass-only garage's registers go with the cache a day into an
@@ -3587,6 +3563,86 @@ def _break_the_entry_stay(monkeypatch):
             return decision
 
         monkeypatch.setattr(controller_module, "decide", cover_first)
+
+    elif mode == "read_plate_held_without_a_picture":
+        # The rule as first built: a car with no picture is held for a person
+        # even when its plate was read clearly. A plate read clearly is part
+        # of the record; such a car is not held.
+        original_entry = decision_module._decide_entry
+
+        def holding_a_read_car(*args, **kwargs):
+            decision = original_entry(*args, **kwargs)
+            if (
+                kwargs.get("pictured") is False
+                and decision.outcome is decision_module.Outcome.ALLOW
+                and decision.reason.startswith("garage takes transients; plate read")
+            ):
+                return replace(
+                    decision,
+                    outcome=decision_module.Outcome.FALLBACK,
+                    fallback=decision_module.Fallback.NO_PICTURE,
+                )
+            return decision
+
+        monkeypatch.setattr(decision_module, "_decide_entry", holding_a_read_car)
+
+    elif mode == "no_picture_opens":
+        # "No record, no opening" undone: a car with no picture is
+        # let in at a garage that takes daily parkers like any other.
+        original_entry = decision_module._decide_entry
+
+        def ignoring_pictures(*args, **kwargs):
+            kwargs["pictured"] = None
+            return original_entry(*args, **kwargs)
+
+        monkeypatch.setattr(decision_module, "_decide_entry", ignoring_pictures)
+
+    elif mode == "old_default_decides":
+        # The hidden "a plate it does not know" setting decides again (as
+        # before 2026-11-08): the lane takes `default_action` from the payload
+        # and the disk, a garage that takes daily parkers with `deny` is read
+        # as pass-only, and at a garage that has not said, `deny` keeps a car
+        # with no rule out and no default sends it to a person.
+        cache_class = decision_module.DecisionCache
+        load_payload, take_settings = cache_class.load_payload, cache_class._take_settings
+
+        def load_with_default(self, payload, **kwargs):
+            load_payload(self, payload, **kwargs)
+            self.old_default = payload.get("default_action")
+
+        def settings_with_default(self, state):
+            take_settings(self, state)
+            self.old_default = state.get("default_action")
+
+        monkeypatch.setattr(cache_class, "load_payload", load_with_default)
+        monkeypatch.setattr(cache_class, "_take_settings", settings_with_default)
+        original_admits = decision_module.garage_admits
+
+        def admits_with_default(cache):
+            said = original_admits(cache)
+            if said == decision_module.ADMITS_TRANSIENTS and (
+                getattr(cache, "old_default", None) == "deny"
+            ):
+                return decision_module.ADMITS_PASSES_ONLY
+            return said
+
+        monkeypatch.setattr(decision_module, "garage_admits", admits_with_default)
+        original_decide = controller_module.decide
+
+        def deciding_on_default(identity, cache, **kwargs):
+            decision = original_decide(identity, cache, **kwargs)
+            if kwargs.get("direction") != "exit" and decision.reason.startswith(
+                "no rule for plate; the garage has not said"
+            ):
+                old = getattr(cache, "old_default", None)
+                if old == "deny":
+                    return replace(decision, outcome=decision_module.Outcome.DENY)
+                if old is None:
+                    return replace(decision, outcome=decision_module.Outcome.FALLBACK,
+                                   fallback=decision_module.Fallback.UNKNOWN_VEHICLE)
+            return decision
+
+        monkeypatch.setattr(controller_module, "decide", deciding_on_default)
 
     else:
         raise RuntimeError(f"unknown BREAK_ENTRY_STAY mode: {mode}")
@@ -3842,6 +3898,32 @@ def _break_the_settled_exit(monkeypatch):
     elif mode == "no_receipt":
         # The text receipt the driver asked for is never sent.
         monkeypatch.setattr(case_module, "send_receipt", lambda case, platform, display: False)
+
+    elif mode == "failed_text_says_nothing":
+        # A text receipt that did not go: the driver who typed a number is
+        # told nothing.
+        monkeypatch.setattr(case_module, "text_did_not_go", lambda code: False)
+
+    elif mode == "only_no_credits_says_so":
+        # The rule as first built: only "no credits" puts the line on the
+        # screen; a text that failed for any other reason shows nothing.
+        monkeypatch.setattr(
+            case_module, "text_did_not_go", lambda code: code == "no_sms_credits")
+
+    elif mode == "already_sent_says_unavailable":
+        # A receipt the platform says was already sent is shown as a text
+        # that did not go.
+        monkeypatch.setattr(case_module, "text_did_not_go", lambda code: True)
+
+    elif mode == "receipt_line_never_cleared":
+        # The last car's receipt stays on the screen for the next driver.
+        arm = LaneController._arm
+
+        def arming(self, *args, **kwargs):
+            self._receipt_on_screen = False
+            return arm(self, *args, **kwargs)
+
+        monkeypatch.setattr(LaneController, "_arm", arming)
 
     elif mode == "rolled_on_car_let_out":
         # A clear of any length under the two seconds is taken for a flicker:
@@ -4261,3 +4343,649 @@ def _break_the_settled_exit(monkeypatch):
 
     else:
         raise RuntimeError(f"unknown BREAK_EXIT_SETTLED mode: {mode}")
+
+
+# ---------------------------------------------------------------------------
+# scripts/listed_as_parked_fail_control.py sets BREAK_LISTED_AS_PARKED and
+# requires tests/test_listed_as_parked.py to FAIL.
+# ---------------------------------------------------------------------------
+
+
+@_pytest.fixture(autouse=True)
+def _break_listed_as_parked(monkeypatch):
+    mode = os.environ.get("BREAK_LISTED_AS_PARKED")
+    if not mode:
+        return
+
+    from lane_controller import controller as controller_module
+    from lane_controller.controller import LaneController
+
+    if mode == "never_refused":
+        monkeypatch.setattr(LaneController, "_listed_as_parked", lambda self, identity: None)
+    elif mode == "plate_alone":
+        # Any open stay under the plate refuses the car, whatever its look.
+        def first(self, descriptor, candidates):
+            return candidates[0]["id"]
+
+        monkeypatch.setattr(LaneController, "_same_as_an_entry", first)
+    elif mode == "stale_copy_refuses":
+        monkeypatch.setattr(LaneController, "_stays_copy_fresh", lambda self: True)
+    elif mode == "failure_refuses":
+        original = LaneController._same_as_an_entry
+
+        def compare(self, descriptor, candidates):
+            try:
+                return self.banned_matcher.match(descriptor, candidates)
+            except Exception:  # noqa: BLE001
+                return candidates[0]["id"]
+
+        assert original is not None
+        monkeypatch.setattr(LaneController, "_same_as_an_entry", compare)
+    elif mode == "qr_may_open_it":
+        original_decision = controller_module.Decision
+
+        def decision(*args, **kwargs):
+            if kwargs.get("reason") == "listed_as_parked":
+                kwargs["qr_may_open"] = True
+            return original_decision(*args, **kwargs)
+
+        monkeypatch.setattr(controller_module, "Decision", decision)
+    elif mode == "unsure_plate":
+        monkeypatch.setattr(
+            controller_module, "plate_read", lambda identity, threshold: identity.plate
+        )
+    elif mode == "unreported":
+        # The lane refuses and keeps the refusal to itself: no row, no alert.
+        monkeypatch.setattr(LaneController, "_report_listed_as_parked",
+                            lambda self, lane, session_id, frames: None)
+    elif mode == "visit_unnamed":
+        # The report leaves out the visit the car matched.
+        original_report = LaneController._report_listed_as_parked
+
+        def report(self, lane, session_id, frames):
+            return original_report(self, lane, "", frames)
+
+        monkeypatch.setattr(LaneController, "_report_listed_as_parked", report)
+    elif mode == "future_is_fresh":
+        # A refresh stamp in the future reads as a fresh copy.
+        import time
+
+        def fresh(self):
+            refreshed = self.cache.stays_refreshed_at
+            limit = self.config.listed_as_parked_copy_max_age_s
+            return refreshed is not None and time.time() - refreshed <= limit
+
+        monkeypatch.setattr(LaneController, "_stays_copy_fresh", fresh)
+    elif mode == "any_copy_age":
+        # The copy age is taken whatever it is: 0, a negative, nan, inf.
+        from lane_controller import config as config_module
+
+        original_check = config_module.positive_finite
+
+        def check(value, name):
+            if name != "listed_as_parked_copy_max_age_s":
+                original_check(value, name)
+
+        monkeypatch.setattr(config_module, "positive_finite", check)
+    elif mode == "new_event_per_arm":
+        # Every re-arm of the same refused car is a new report, a new event id.
+        original_report = LaneController._report_listed_as_parked
+
+        def report(self, lane, session_id, frames):
+            self._listed_episode = None
+            return original_report(self, lane, session_id, frames)
+
+        monkeypatch.setattr(LaneController, "_report_listed_as_parked", report)
+    elif mode == "wall_clock_age":
+        # The copy's age is read on the wall clock, not the lane's own.
+        import time
+
+        def fresh(self):
+            refreshed = self.cache.stays_refreshed_at
+            limit = self.config.listed_as_parked_copy_max_age_s
+            return refreshed is not None and 0 <= time.time() - refreshed <= limit
+
+        monkeypatch.setattr(LaneController, "_stays_copy_fresh", fresh)
+    else:
+        raise RuntimeError(f"unknown BREAK_LISTED_AS_PARKED mode: {mode}")
+
+
+# ---------------------------------------------------------------------------
+# scripts/left_unpaid_fail_control.py sets BREAK_LEFT_UNPAID and requires
+# tests/test_left_unpaid.py to FAIL. Each mode breaks one guarantee of a car
+# that left with nothing paid, never the fixture that drives it.
+# ---------------------------------------------------------------------------
+
+
+@_pytest.fixture(autouse=True)
+def _break_left_unpaid(monkeypatch):
+    mode = os.environ.get("BREAK_LEFT_UNPAID")
+    if not mode:
+        return
+
+    from lane_controller import controller as controller_module
+    from lane_controller import events as events_module
+    from lane_controller.controller import LaneController
+    from lane_controller.events import EventQueue
+
+    if mode == "crossed_unrecorded":
+        # The exit crossing with nothing pending is a log line again.
+        assert hasattr(LaneController, "_left_unpaid_crossing"), "the crossing anchor has moved"
+        monkeypatch.setattr(LaneController, "_left_unpaid_crossing", lambda self, lane: None)
+    elif mode == "waiting_unrecorded":
+        # The car that left its waiting case is only left to a person.
+        original = EventQueue.record
+
+        def record(self, kind, lane_id, **detail):
+            if kind == "left_unpaid" and detail.get("cause") == "left_waiting":
+                return events_module.LaneEvent(kind="dropped", lane_id=lane_id, at=0.0)
+            return original(self, kind, lane_id, **detail)
+
+        monkeypatch.setattr(EventQueue, "record", record)
+    elif mode == "unsure_plate_sent":
+        # A plate read below the lane's confidence goes out as the car's plate.
+        monkeypatch.setattr(
+            controller_module, "plate_read", lambda identity, threshold: identity.plate
+        )
+    elif mode == "on_the_read_window":
+        # It is a log event again: the plate on every consumer's read window.
+        monkeypatch.setattr(
+            events_module, "SESSION_KINDS", frozenset({"session_open", "session_close"})
+        )
+    elif mode == "pictures_unlisted":
+        # The pictures are queued and the event does not name them.
+        original_listed = EventQueue.queue_pictures_listed
+
+        def listed(self, event_id, frames, side=None):
+            original_listed(self, event_id, frames, side)
+            return []
+
+        monkeypatch.setattr(EventQueue, "queue_pictures_listed", listed)
+    elif mode == "no_side":
+        # A picture's side is dropped from the listing.
+        original_listing = events_module.picture_listing
+
+        def listing(picture):
+            body = original_listing(picture)
+            body.pop("side", None)
+            return body
+
+        monkeypatch.setattr(events_module, "picture_listing", listing)
+    elif mode == "no_car_recorded":
+        # A crossing the camera says no car made is recorded as a car that left.
+        original_identity = LaneController._crossing_identity
+
+        def identity(self, frames):
+            from lane_controller import VehicleIdentity
+
+            return original_identity(self, frames) or VehicleIdentity(plate=None)
+
+        monkeypatch.setattr(LaneController, "_crossing_identity", identity)
+    elif mode == "refused_is_dropped":
+        # A refused left_unpaid is dropped, as every refused item was.
+        from lane_controller.sync import PlatformTransport
+
+        assert hasattr(PlatformTransport, "held_back"), "the keep anchor has moved"
+        monkeypatch.setattr(PlatformTransport, "held_back", lambda self: (set(), set()))
+    elif mode == "retried_for_ever":
+        # No cap: a refused left_unpaid is sent again on every flush, for ever.
+        from lane_controller import sync as sync_module
+
+        monkeypatch.setattr(sync_module, "LEFT_UNPAID_TRIES", 10**9)
+    elif mode == "held_off_the_disk":
+        # Past the cap it leaves the outbox file too: lost at the next start.
+        original_remove = EventQueue._remove
+
+        def remove(self, part, keep_on_disk=frozenset()):
+            return original_remove(self, part)
+
+        monkeypatch.setattr(EventQueue, "_remove", remove)
+    elif mode == "any_drop_is_left":
+        # Every dropped case is a car that left: a new car arming, a settled case.
+        original_drop = LaneController._drop_exit_case
+
+        def drop(self, reason, *, car_left=False):
+            return original_drop(self, reason, car_left=True)
+
+        monkeypatch.setattr(LaneController, "_drop_exit_case", drop)
+    elif mode == "no_route_for_ever":
+        # The switch is not read: a 404 with it off is retried on every start.
+        from lane_controller.sync import PlatformTransport
+
+        original_init = PlatformTransport.__init__
+
+        def init(self, *args, **kwargs):
+            kwargs["left_unpaid_events"] = True
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(PlatformTransport, "__init__", init)
+    elif mode == "kept_said_dropped":
+        # A kept refusal is logged as dropped.
+        from lane_controller.sync import PlatformTransport
+
+        original_guarded = PlatformTransport._guarded
+        monkeypatch.setattr(
+            PlatformTransport, "_guarded",
+            lambda self, call, kept=False: original_guarded(self, call),
+        )
+    elif mode == "empty_region_sent":
+        # A plate region read empty goes out as "".
+        original_detail = LaneController._left_unpaid_detail
+
+        def detail(self, identity, cause, pictures, *, exit_id=None):
+            body = original_detail(self, identity, cause, pictures, exit_id=exit_id)
+            if body.get("plate") and identity is not None:
+                body["plate_region"] = identity.plate_region
+            return body
+
+        monkeypatch.setattr(LaneController, "_left_unpaid_detail", detail)
+    else:
+        raise RuntimeError(f"unknown BREAK_LEFT_UNPAID mode: {mode}")
+
+
+# ---------------------------------------------------------------------------
+# Deliberate breakage, for the device drivers' fail-control.
+#
+# scripts/devices_fail_control.py sets BREAK_DEVICES and requires the camera
+# and gate box suites to FAIL. Each break is a safety rule of the two drivers
+# undone at the line that carries it.
+# ---------------------------------------------------------------------------
+
+
+@_pytest.fixture(autouse=True)
+def _break_the_devices(monkeypatch):
+    mode = os.environ.get("BREAK_DEVICES")
+    if not mode:
+        return
+
+    import urllib.request
+
+    from lane_controller import axis_io, device_http, snapshot
+    from lane_controller import cli as cli_module
+    from lane_controller import config as config_module
+
+    if mode == "pulse_is_a_hold":
+        # The relay is switched on and never off: the barrier is held open.
+        monkeypatch.setattr(axis_io, "pulse_action", lambda port, ms: f"{port}:/")
+    elif mode == "url_password_allowed":
+        # A password in a device address is accepted, so it lives in the
+        # configuration file, its backups and every access log.
+        for module in (device_http, config_module):
+            monkeypatch.setattr(module, "refuse_credentials_in_url", lambda url, where: None)
+    elif mode == "secret_echoed":
+        # A refused credential file is quoted in the refusal, which `serve`
+        # prints: the password reaches the terminal and the service log.
+        original = device_http.read_credentials_file
+
+        def echoing(path_text, where):
+            try:
+                return original(path_text, where)
+            except device_http.DeviceConfigRefused as exc:
+                with open(path_text, encoding="utf-8") as handle:
+                    raise device_http.DeviceConfigRefused(f"{exc} [{handle.read()}]") from None
+
+        for module in (device_http, cli_module):
+            monkeypatch.setattr(module, "read_credentials_file", echoing)
+    elif mode == "unknown_reads_occupied":
+        # The last reading is trusted however old or failed: a box that has
+        # stopped answering still reads a car on the loop.
+        monkeypatch.setattr(
+            axis_io.AxisGateBox, "occupied", lambda self, port: self._known.get(port, False)
+        )
+    elif mode == "mapping_not_checked":
+        # Inputs that do not match the declared loops start anyway.
+        monkeypatch.setattr(config_module, "gate_box_geometry_fault", lambda *args: None)
+    elif mode == "any_file_mode":
+        # A credential file anyone on the machine can read is read.
+        monkeypatch.setattr(device_http, "SECRET_FORBIDDEN_MODE", 0)
+    elif mode == "redirect_followed":
+        # A 3xx is followed, with the request a credential rides on.
+        def following(*handlers):
+            return urllib.request.build_opener(*handlers)
+
+        for module in (device_http, axis_io, snapshot):
+            monkeypatch.setattr(module, "build_opener", following)
+    elif mode == "vend_failure_swallowed":
+        # A pulse that did not reach the box is recorded as a vend.
+        def swallowing(self, reason):
+            try:
+                self.box.pulse()
+            except Exception:  # noqa: BLE001 -- the break
+                pass
+
+        monkeypatch.setattr(axis_io.GateBoxVend, "vend", swallowing)
+    elif mode == "basic_for_the_gate_box":
+        # The credential that opens a barrier is sent under Basic, in the clear.
+        def with_basic(*handlers):
+            return device_http.build_opener(
+                *handlers, urllib.request.HTTPBasicAuthHandler(handlers[0].passwd)
+            )
+
+        monkeypatch.setattr(axis_io, "build_opener", with_basic)
+    elif mode == "digest_gives_up_for_good":
+        # urllib's own Digest handler: six logins per refused request, and
+        # after the first give-up never another try until a restart.
+        monkeypatch.setattr(
+            device_http.DigestOnce,
+            "http_error_401",
+            urllib.request.HTTPDigestAuthHandler.http_error_401,
+        )
+    elif mode == "camera_raises":
+        # A camera failure leaves the feed as an exception into the lane.
+        def raising(self, count=1):
+            return [
+                snapshot.Frame(image_bytes=camera.snapshot(), captured_at=0.0,
+                               camera_id=camera.camera_id)
+                for camera in self.cameras[:count]
+            ]
+
+        monkeypatch.setattr(snapshot.SnapshotCameraFeed, "grab", raising)
+    elif mode == "camera_no_deadline":
+        # No deadline at all: the lane waits on the request itself, and the
+        # body is read for as long as the camera keeps sending.
+        original_init = snapshot.SnapshotCamera.__init__
+
+        def no_deadline(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            self._clock = lambda: 0.0
+
+        monkeypatch.setattr(snapshot.SnapshotCamera, "__init__", no_deadline)
+        monkeypatch.setattr(snapshot.SnapshotCamera, "snapshot", lambda self: self._snapshot())
+    elif mode == "headers_not_bounded":
+        # Only the body is held to the deadline: the connect, the challenge
+        # and the reply headers each get the socket timeout, however many.
+        monkeypatch.setattr(snapshot.SnapshotCamera, "snapshot", lambda self: self._snapshot())
+    elif mode == "failed_pulse_keeps_the_decision":
+        # A pulse that certainly did not happen still uses the decision up:
+        # the person's retry is `already_completed`, and nothing opens.
+        from lane_controller.controller import LaneController
+
+        monkeypatch.setattr(LaneController, "_give_back", lambda self, claimed, case: None)
+    elif mode == "failed_pulse_unanswered":
+        # A failed pulse leaves the route as an exception: the caller gets no
+        # answer at all.
+        from lane_controller.vend import AssistedVend
+
+        def unanswered(exc):
+            raise exc
+
+        monkeypatch.setattr(AssistedVend, "_failed_pulse", staticmethod(unanswered))
+    elif mode == "unconfirmed_pulse_given_back":
+        # Every failed pulse is taken as not sent, the late and the odd ones
+        # too: a barrier that may have opened is opened again.
+        from lane_controller import controller as controller_module
+
+        monkeypatch.setattr(controller_module, "VendNotSent", Exception)
+        monkeypatch.setattr(axis_io, "_not_sent", lambda exc: True)
+    elif mode == "pulse_wait_excludes_the_pulse":
+        # The wait for a pulse's answer is the margin alone, so every pulse
+        # longer than the margin times out while the relay is still closed.
+        original_box = axis_io.AxisGateBox.__init__
+
+        def margin_only(self, *args, answer_margin_s, **kwargs):
+            original_box(self, *args, answer_margin_s=answer_margin_s, **kwargs)
+            self.pulse_timeout_s = answer_margin_s
+
+        monkeypatch.setattr(axis_io.AxisGateBox, "__init__", margin_only)
+    elif mode == "stale_answered_every_time":
+        # A unit that says "stale" on every answer is answered every time:
+        # seven requests a read, and a refusal that never says so.
+        monkeypatch.setattr(
+            device_http, "_stale_retry", lambda req, headers: device_http._stale(headers)
+        )
+    elif mode == "stale_false_read_as_stale":
+        # A refusal that says `stale=FALSE` is read as stale, so a refused
+        # credential is sent again.
+        monkeypatch.setattr(
+            device_http,
+            "_stale",
+            lambda headers: "stale" in (headers.get("WWW-Authenticate", "") or "").lower(),
+        )
+    elif mode == "count_reset_only_on_refusal":
+        # The Digest count is reset after a refusal and a success only: six
+        # challenges in a scheme it cannot speak leave it at its limit, and the
+        # next Digest challenge is refused before a credential is sent.
+        def resets_on_refusal(self, req, fp, code, msg, headers):
+            import urllib.error
+
+            try:
+                if (req.get_header(self.auth_header) is not None
+                        and not device_http._stale_retry(req, headers)):
+                    raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+                result = urllib.request.HTTPDigestAuthHandler.http_error_401(
+                    self, req, fp, code, msg, headers
+                )
+                self.reset_retry_count()
+                return result
+            except urllib.error.HTTPError:
+                self.reset_retry_count()
+                raise
+
+        monkeypatch.setattr(device_http.DigestOnce, "http_error_401", resets_on_refusal)
+    elif mode == "stale_searched_not_parsed":
+        # The stale flag is searched for in the challenge's text, so a refusal
+        # whose realm contains "stale=true" is answered again.
+        monkeypatch.setattr(
+            device_http,
+            "_stale",
+            lambda headers: "stale=true" in (headers.get("WWW-Authenticate", "") or "")
+            .lower().replace('"', "").replace(" ", ""),
+        )
+    elif mode == "count_reset_only_on_own_refusal":
+        # The Digest count is reset only where the handler raises its own
+        # refusal: six unusable challenges leave it at its limit for good.
+        def resets_on_own_refusal(self, req, fp, code, msg, headers):
+            import urllib.error
+
+            if (req.get_header(self.auth_header) is not None
+                    and not device_http._stale_retry(req, headers)):
+                self.reset_retry_count()
+                raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+            return urllib.request.HTTPDigestAuthHandler.http_error_401(
+                self, req, fp, code, msg, headers
+            )
+
+        monkeypatch.setattr(device_http.DigestOnce, "http_error_401", resets_on_own_refusal)
+    elif mode == "box_words_hidden":
+        # An unexpected answer is reported without what the box said.
+        monkeypatch.setattr(axis_io, "_words", lambda body: "")
+    elif mode == "pulse_not_bounded":
+        # The pulse is held by the socket timeout alone, step by step: a box
+        # that sends its answer a byte at a time holds the lane for minutes.
+        monkeypatch.setattr(
+            axis_io.AxisGateBox,
+            "_pulse_request",
+            lambda self, query: self._get(self._pulses, query, self.pulse_timeout_s),
+        )
+    elif mode == "second_pulse_while_first_waits":
+        # The pulse still waiting for its answer is forgotten, so the next one
+        # is sent: a second pulse while the first may yet land.
+        monkeypatch.setattr(
+            axis_io.AxisGateBox,
+            "_pulse_busy",
+            property(lambda self: None, lambda self, value: None),
+            raising=False,
+        )
+    elif mode == "unanswerable_challenge_unnamed":
+        # A challenge urllib cannot answer is reported by the error's type name.
+        for module in (axis_io, snapshot):
+            monkeypatch.setattr(
+                module,
+                "unanswerable_challenge",
+                lambda exc: f"answered something this driver cannot use ({type(exc).__name__})",
+            )
+    elif mode == "box_url_path_allowed":
+        # A path, query or fragment on the gate box address is accepted, and
+        # sent with every read and every pulse.
+        monkeypatch.setattr(config_module, "refuse_a_path_on_the_box", lambda url: None)
+    elif mode == "parser_not_line_anchored":
+        # `portN=active` is found anywhere in the answer, inside other words.
+        import re
+
+        monkeypatch.setattr(
+            axis_io, "_PORT_STATE", re.compile(r"port(\d+)=(active|inactive)\b")
+        )
+    elif mode == "checklist_without_relay_idle":
+        # The checklist forgets the relay's idle state: set to rest closed, a
+        # pulse holds the barrier open the rest of the time.
+        import test_gate_box
+
+        written = test_gate_box.the_checklist
+        monkeypatch.setattr(
+            test_gate_box,
+            "the_checklist",
+            lambda: written().replace("normal (idle) state to **open circuit**", "idle state"),
+        )
+    elif mode == "error_body_may_have_opened":
+        # The box's own `Error: ...` refusal is read as an answer that may have
+        # opened: the decision is kept although nothing moved.
+        monkeypatch.setattr(axis_io, "REFUSAL_PREFIX", b"\x00no box answers this")
+    elif mode == "allow_not_sent_used_up":
+        # An automatic open whose pulse certainly did not happen is used up:
+        # the car is still there and nobody can open it.
+        from lane_controller.controller import LaneController
+
+        monkeypatch.setattr(LaneController, "_hold_the_allow", lambda self, case=None: None)
+    elif mode == "server_error_not_sent":
+        # A 5xx is read as a refusal before the box acted: a box that pulsed
+        # and then failed has its decision given back and is pulsed again.
+        monkeypatch.setattr(axis_io, "refused_before_acting", lambda status: True)
+    elif mode == "held_case_left_out":
+        # A held automatic open keeps its exit case to itself: a person's
+        # open closes a paid car with no case, and the lane never lets it out.
+        from lane_controller.controller import LaneController
+
+        holds = LaneController._hold_the_allow
+        monkeypatch.setattr(
+            LaneController, "_hold_the_allow", lambda self, case=None: holds(self)
+        )
+    elif mode == "held_close_unpriced":
+        # A person's completion of a held automatic open closes with no price.
+        from lane_controller.controller import LaneController
+
+        monkeypatch.setattr(LaneController, "take_completion_pricing", lambda self, at: None)
+    elif mode == "held_case_closed_as_taken":
+        # A held open's paid case, let out by a person, is closed as a case a
+        # person took: its payment cancelled, no receipt.
+        from lane_controller.controller import LaneController
+
+        def as_taken(self, case):
+            self._cancel_on_reader(case)
+            if self.exit_display is not None:
+                self.exit_display.show_exit(None)
+            self._discard_exit_input()
+
+        monkeypatch.setattr(LaneController, "_held_case_let_out", as_taken)
+    elif mode == "hold_outlives_its_car":
+        # Both of the hold's guards gone: it is never cleared at the next
+        # decision and never compared with it, so the next car's automatic
+        # `allow` can be completed again -- a second pulse.
+        from lane_controller.controller import LaneController
+
+        holds = LaneController._hold_the_allow
+
+        def sticky(self, case=None):
+            holds(self, case)
+            self._held_for_ever = True
+
+        monkeypatch.setattr(LaneController, "_hold_the_allow", sticky)
+        monkeypatch.setattr(
+            LaneController, "allow_held", lambda self: getattr(self, "_held_for_ever", False)
+        )
+    elif mode == "held_close_at_completion_time":
+        # A held open a person let out closes at the person's time, not at
+        # the time its price was made.
+        from lane_controller.controller import LaneController
+
+        monkeypatch.setattr(LaneController, "take_completion_transit_at", lambda self, at: at)
+    elif mode == "qr_claims_a_completed_refusal":
+        # The QR's claim takes a refusal a person's open already completed.
+        from lane_controller.controller import LaneController
+        from lane_controller.controller import to_iso as stamp
+
+        def claims_anyway(self):
+            claimed = stamp(self._clock())
+            with self._exit_lock:
+                self.last_decision_completed_at = claimed
+            return claimed
+
+        monkeypatch.setattr(LaneController, "_claim_for_qr", claims_anyway)
+    elif mode == "held_allow_completed_twice":
+        # A held automatic open stays completable after its completion pulsed:
+        # the driver's display code again, or a person's open, pulses twice.
+        from lane_controller.controller import LaneController
+
+        completes = LaneController.complete_vend
+
+        def completes_and_hands_back(self, identity, **kwargs):
+            at = completes(self, identity, **kwargs)
+            if self.allow_held():
+                self.last_decision_completed_at = None
+            return at
+
+        monkeypatch.setattr(LaneController, "complete_vend", completes_and_hands_back)
+    elif mode == "qr_pulsed_before_its_claim":
+        # The QR's open claims nothing before the relay: after a pulse that
+        # may have opened, a person's open, or the same QR again, pulses twice.
+        from lane_controller.controller import LaneController
+        from lane_controller.sync import to_iso
+
+        monkeypatch.setattr(LaneController, "_claim_for_qr", lambda self: to_iso(self._clock()))
+    elif mode == "password_trimmed":
+        # The credential line is trimmed: a password with an edge space is
+        # quietly changed into one the device refuses.
+        original = device_http.read_credentials_file
+
+        def trimmed(path_text, where):
+            user, password = original(path_text, where)
+            return user.strip(), password.strip()
+
+        for module in (device_http, config_module):
+            monkeypatch.setattr(module, "read_credentials_file", trimmed, raising=False)
+        import test_gate_box
+
+        monkeypatch.setattr(test_gate_box, "read_credentials_file", trimmed)
+    elif mode == "unconfirmed_answer_uncoded":
+        # The 502 for a pulse that may have opened carries no fixed code, so a
+        # caller can only tell a person that the lane is unavailable.
+        from lane_controller import vend as vend_module
+
+        monkeypatch.setattr(vend_module, "VEND_UNCONFIRMED", None)
+    elif mode == "checklist_without_restart":
+        # The checklist fixes the role and forgets the restart: the refused
+        # pulse's fault stays up and every open is refused all day.
+        import test_gate_box
+
+        written = test_gate_box.the_checklist
+        monkeypatch.setattr(
+            test_gate_box,
+            "the_checklist",
+            lambda: written().replace("then restart the lane (step 6)", ""),
+        )
+    elif mode == "not_a_jpeg_accepted":
+        # Whatever the camera answers is a picture.
+        monkeypatch.setattr(snapshot, "JPEG_MAGIC", b"")
+    elif mode == "fault_never_reported":
+        # The drivers keep their failures to themselves: nothing reaches the
+        # health route, so nothing reaches a person.
+        monkeypatch.setattr(axis_io.AxisGateBox, "fault", lambda self: None)
+        monkeypatch.setattr(snapshot.SnapshotCameraFeed, "fault", lambda self: None)
+    elif mode == "health_says_ok":
+        # A device that has not failed is reported `ok`, a measurement
+        # nothing made.
+        from lane_controller.contract import HealthState
+        from lane_controller.service import LaneService
+
+        def says_ok(device):
+            fault = getattr(device, "fault", None)
+            if fault is None:
+                return HealthState.OK
+            return HealthState.ACTIVE if fault() else HealthState.OK
+
+        monkeypatch.setattr(LaneService, "_device_fault", staticmethod(says_ok))
+    else:
+        raise RuntimeError(f"unknown BREAK_DEVICES mode: {mode}")
+
+
+
+

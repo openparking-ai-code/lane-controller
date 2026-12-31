@@ -374,14 +374,34 @@ The owner's entry rule (2026-10-26) changes which outcome a consumer sees at an
 ENTRY lane whose garage has stated `transient_available`. The closed set does
 not change; how often each member appears does.
 
-- **A garage that takes transients** decides `allow` for every car it sees --
-  a plate read below the lane's confidence, no plate, an unknown car, an engine
-  that did not answer (`cause` names which failure), rules past their age.
-  `fallback` there is `lane_closed` only (full or closed to everyone); `deny`
-  is a banned car or an owner's rule against the plate; `no_vehicle` is nothing
-  there. An intercom consumer will no longer see `low_confidence`,
-  `no_plate_read`, `unknown_vehicle`, `engine_unreachable` or `stale_rules` at
-  such a lane's entry.
+- **A garage that takes transients** decides `allow` for every car it has a
+  record of -- a plate read below the lane's confidence, no plate, an unknown
+  car, an engine that did not answer (`cause` names which failure), rules past
+  their age. `fallback` there is `lane_closed` (full or closed to everyone) or
+  **`no_picture`** (below); `deny` is a banned car or an owner's rule against
+  the plate; `no_vehicle` is nothing there. An intercom consumer will no
+  longer see `low_confidence`, `no_plate_read`, `unknown_vehicle`,
+  `engine_unreachable` or `stale_rules` at such a lane's entry.
+
+  **No record, no opening (2026-11-09): `no_picture`.** A car is
+  known by the combination -- its pictures, colour, shape and plate -- and a
+  plate read at the lane's confidence is part of that record (not yet decided).
+  When the camera
+  handed the lane no picture of the car (every frame of the arming read is
+  empty, or there is none) **and no plate was read at the lane's confidence**,
+  the lane holds no record of the car and such a garage's entry does not open
+  by itself: the decision is `fallback` with the reason `no_picture`, and it
+  is recorded once as `fallback_needs_human`. A car read clearly with no
+  picture is **not** held: it is decided as any car read clearly is, and the
+  free text of its `decision` event says no picture was taken. **It is a
+  person's case**: `display_code_confirmed` is refused `not_completable`, as
+  at a closed lane and at a pass-only garage, no registration QR opens it, and
+  `human_open_now` or `human_open_and_flag` opens it. A consumer that offers a
+  driver a display code must not offer one for `no_picture`; a consumer that
+  does not know the reason escalates to a person, which is the same answer.
+  "A picture" is what the lane holds at the moment it decides (a
+  frame that is not empty). Keeping it is done after the opening, with the
+  stay, as every picture is.
 - **A monthly/pass-only garage** decides `allow` for a car its registers cover
   today and `deny` for every other car whose plate it read with confidence,
   full or not. `human_open_now` overrides that `deny` exactly as it overrides
@@ -493,7 +513,10 @@ driver's word for when they came in, or let out by a person.
   (`needs: "cancel_refused"`). When the next car arrived, the cancel is
   queued after the next car's frames are taken, and no other case's fee is
   handed to the reader until it is confirmed (`no_payment` counts as
-  confirmed: nothing was on the reader). A car held that way for 20 seconds
+  confirmed: nothing was on the reader). A `/pay` whose answer was lost (a
+  timeout, a 5xx) counts as a fee on the reader: the case is marked before
+  every `/pay`, the mark is kept on disk first, and a let-go of that case, or
+  a restart, asks the cancel. A car held that way for 20 seconds
   gets `fallback_needs_human` with `needs: "fee_held"` and its own `exit_id`,
   once; its fee goes on waiting. A
   409 `exit_paid` means the card had already paid: the platform settles the
@@ -561,9 +584,57 @@ driver's word for when they came in, or let out by a person.
   seconds at most five times. A clear under the old case longer than a
   flicker, measured when the car is seen on the loop again before the QR
   goes out, drops it to a person (`needs: "left"`) instead.
+- **A phone typed while the case waits for payment** is claimed for a
+  validation on the case's stay first, once per number typed, in one direct
+  request that is never queued: `POST /api/v1/lane/exits/:id/validation`
+  `{"phone": "<as typed>"}`, answered `{"validation": {"outcome": "held" |
+  "not_found" | "not_linked" | "longer_than_a_day", "on_this_case"?: bool}}`.
+  `held` with `on_this_case: false` asks the case again as the same stay, by
+  the rules a covered QR asks it (above): the platform prices the new case
+  with the validation, the old case's payment is canceled and off the reader,
+  and the lowered fee goes to the reader -- a fee of zero is settled and the
+  barrier opens. The case is asked again **once per validation**: the new
+  case, and the car's case once asked, claim no further number. Never while
+  a card is on the old case's fee (its payment anything but none, `open` or
+  `canceled`), at the claim or at any try of the ask-again: a fee being taken
+  is never lowered. A 503 `payment_unsettled` is waited out the same way;
+  given up on, refused, or stopped by a card, the case goes on at the fee as
+  priced, no person is called, a warning says plainly that the validation is
+  not on the fee, and the display's view carries `validation_not_applied:
+  true`. **The close of a case whose fee carried a validation line, and that
+  the reader took (`/pay` answered `sent: true`), reports that fee as
+  `reader_shown`** (`{fee_minor, currency}`), for the record; a figure the
+  reader's own screen sealed for the stay goes first. The platform does not
+  read it for a case: it keeps the hold when the case it closes carried it,
+  from the case's own fee, and gives it back otherwise. `held`
+  with `on_this_case: true`, any other outcome, a refusal (409 by name, or 429
+  `too_many_phone_tries`) or a platform out of reach leaves the fee as priced,
+  and nothing is asked again. Once the case's fee carries a validation line
+  (`code: "validation"`) a further number is not sent. The number is held on
+  the case in memory only -- never on an event, the outbox, a log line or
+  disk -- and is the receipt's below: the one that got the validation, else
+  the last one typed. A number typed after paying is the receipt's only. The
+  outcome rides on the display's view as `validation`; the words for it
+  belong to the driver screen.
 - **When it is settled**, the barrier opens, `vended` names the case, and the
   stay's close names it too. Then a text receipt goes to the phone the driver
-  gave, once, best effort: after the barrier, never before it.
+  gave, once, best effort: after the barrier, never before it. **When that
+  text did not go, for any reason** (the account has no text credits left,
+  texts are off, the number is outside the United States and Canada, the
+  provider refused it, or the platform could not be reached), the driver who
+  typed a number is told on the exit display, with the receipt shown there
+  instead; the reason is not shown. The display is
+  handed `{"needs": null, "fee": <what was paid>, "paid": true,
+  "receipt_on_screen": true, "text_receipt": "unavailable", "message": {"en":
+  "Text receipts aren't available right now."}}` and shows `message` as it is.
+  The line is English only; no other language is carried until its wording
+  is approved. The view stays
+  until this lane next arms, and carries no phone and no plate. The one
+  refusal that shows nothing is `receipt_sent`: the receipt for that payment
+  was already sent. What the driver typed is that case's only: the exit
+  keypad's receipt phone and entry time are drained and thrown away whenever
+  a case ends (let out, taken by a person, dropped) and whenever a new car
+  arrives.
 - **A person can always open it**: `POST /v1/lane/vend` at the lane, or the
   case's let-out on the platform. The lane drops the case when a person opens
   for the car, the close of that car names the case, and the barrier moves
@@ -671,7 +742,7 @@ Where the `not_measured` signals live today, so nobody has to go looking:
   of them into a fault, and nothing has measured how many in a row a run is. A
   threshold invented here would be a number nobody measured, applied at every
   site;
-- `camera_feed_lost`, `lens_obstructed_or_dark` and `reference_not_recognised` —
+- `lens_obstructed_or_dark` and `reference_not_recognised` —
   the identification engine's own `GET /v1/health`, under `camera_faults`. That
   field is a **count since that service started**, not a current state, and a
   count is not a state: a camera that failed at 3am and was fixed at 4am reports
@@ -775,6 +846,29 @@ settle; it clears when the lane restarts, by which point a person has been
 there. And it is never `ok` because nothing here observes the loops WORKING: an
 ordinary arrival's crossing wait is not bounded by this deadline, so silence is
 not evidence of health.
+
+`vend_relay_fault` is measured where a **gate box** drives the relay
+(`[gate_box]`, `axis_io.py`): it is `active` while the unit does not answer the
+reads of its inputs (every `[gate_box] poll_interval_s`), or the last pulse
+did not reach it, or it refused the last pulse — a refusal stays `active` until
+a pulse is taken, because a unit that answers reads has not shown its relay
+works. A unit that does not answer also leaves every input reading clear, so
+nothing arms and nothing opens. On a lane whose relay is simulated it answers
+`unknown`. It is in `vend_blocking`, so while it is `active` the assisted vend
+is refused: a person opens the barrier by hand.
+
+`camera_feed_lost` is measured where the **snapshot driver** reads the cameras
+(`[camera] snapshot_url`, `snapshot.py`): `active` while any camera's last
+snapshot failed — no answer, too late, a credential refused, or a body that is
+not a JPEG. It is not read from the engine's `camera_faults` count, which is a
+count since start and not a state. The car that camera failed for goes on
+with the frames the other cameras gave; with none, the lane holds no record of
+it and it is a person's case (`fallback`, `no_picture`). `unknown` on a
+simulated camera and before the first car.
+
+Both are `active` or `unknown` and **never `ok`**, for the stuck loops' reason:
+a box that answered its last read has not shown its relay works, and a camera
+that gave the last car a picture has not been found working now.
 
 `outbox_depth_growing` reads the outbox's PENDING DEPTH — every undelivered
 event, log entries and session actions alike — against a per-site threshold,
@@ -1020,8 +1114,47 @@ order. The full set is published under **The closed sets** as `vend_refusals`.
 | 6 | `decision_stale` | `decision_at` is older than `[lane] completion_max_age_s` |
 | 7 | `decision_mismatch` | `decision_at` is not the moment of this lane's last decision — **or this lane has decided nothing**, which is the same fact to a caller |
 | 8 | `already_completed` | that decision **has already been completed**, whatever key this call carries |
-| 9 | `not_completable` | the last decision's outcome is `allow` or `deny`; see below |
+| 9 | `not_completable` | the last decision's outcome is `allow` or `deny`, or a display code was sent for a case only a person's word completes; see below |
 | 10 | `busy` | a vend is in progress on this lane |
+
+**A pulse that fails is answered too**, never left without an answer:
+
+- **The relay certainly did not move** -- nothing reached it, it answered a
+  **4xx** refusal, or it answered its own `Error: ...` refusal of the action:
+  **`409 malfunction_active`**, naming `vend_relay_fault`.
+  The decision is **given back**, as though this call had not been made, so a
+  retry once the fault clears completes it. Nothing opened, so nothing is
+  owed: one decision is still at most one vend.
+- **The relay did not confirm the pulse** -- a late answer, a server error
+  (**5xx**: the box may have acted before it failed), or an answer that is not
+  the document's: **`502`**, `{"contract_version": 2, "code":
+  "vend_unconfirmed", "error": "..."}`. The `code` is fixed, so a caller can
+  tell a person the barrier **may have opened** rather than that it could not
+  open. The decision **stays completed** and a retry is refused. Look at the
+  barrier; another vend needs another arrival.
+
+**An automatic `allow` whose pulse certainly did not happen** is held: the car
+is still there, so this route completes that decision once, as it completes a
+fallback, under every other refusal above. That is the only change to what the
+route accepts. **A display code may complete it too** (the driver's own next
+try; the car is still owed its way through), where a display code completes
+anything at all. It completes **once**: the first completion pulses once, and
+every later try is refused `already_completed` and moves nothing -- the same
+code again or a person's open. A QR is not presented for an `allow` at all. An
+`allow` whose pulse was sent and not confirmed stays
+`not_completable`. The hold ends with its car: the next decision is a new
+case. At an exit, the held `allow`'s case goes back to the lane: the lane's next
+turn lets the car out against it once the relay answers, or a person's open
+does. Either way the close names the case, carries the decision's price
+(`local_decision`) and is **at the case's exit time**, the time that price was
+made, however long after it the person opened. A paid case's receipt goes out,
+as for any paid car.
+
+**A QR's open claims the decision before the relay**, under the same lock as a
+person's open: one of the two opens, and the other is refused
+`already_completed`. That holds when the person's open lands after the QR's
+answer was checked: the claim looks again, and the QR opens nothing. A QR pulse that certainly did not happen gives the claim
+back; one the relay did not confirm keeps it.
 
 `malfunction` is present on **every** refusal, `null` on all but
 `malfunction_active`. A field carried by one refusal and absent from six cannot
@@ -1062,7 +1195,11 @@ overturning a rule is a deliberate, single, named act: `human_open_now` on a
 `assisted_identity` carries `override_of: "deny"`. No other authority overrides
 a rule, `human_open_and_flag` included: a completion the human is unsure about
 and a human overturning a refusal are different acts, and one of them is not
-made safer by being uncertain.
+made safer by being uncertain. **And `display_code_confirmed` completes
+nothing where only a person's word may**: at a lane its owner has closed, at
+the entry of a monthly/pass-only garage, and for a decision made with no
+picture of the car (`reason: no_picture`). Either human authority still opens
+each of them.
 
 **Refusal 2 refuses on a PUBLISHED SUBSET, `vend_blocking`, and not on the whole
 table.** The five members are listed in full under **The closed sets**: they are
@@ -1145,6 +1282,117 @@ and that is what a monitor is for: a barrier that opened on a human's say-so
 with nothing watching is the thing this event exists to prevent. It carries no
 ticket, no plate and no key, so what is exposed is the fact and the authority
 and nothing that identifies the driver.
+
+## Listed as parked: the entry refusal, and the copy's age
+
+Behind `[lane] listed_as_parked_check` (off). The platform's
+stays feed (`GET /lane/stays`) MAY carry each open stay's entry look:
+
+```json
+{"session_id": "s-1", "plate": "…", "entry_at": "…", "open": true,
+ "entry_descriptor": "<the identity service's descriptor at the entry>"}
+```
+
+With the check on, an ENTRY decides `deny`, **reason `listed_as_parked`**, for a
+car whose plate (read at the lane's confidence) has an open stay in the lane's
+copy AND whose look the identity service says is that stay's entry look (the
+banned list's comparison and thresholds). The gate stays shut; the lane's
+screen shows what every refusal shows (the reason is said only at the
+intercom); a registration QR may never open it (`qr_may_open` is false); a
+person's `human_open_now` overrides it as it overrides any refusal.
+
+**Nothing is refused on this ground** when the car has no look read, no open
+stay under the plate carries an entry look, the comparison is not wired, says
+another car or fails, or **the copy of the stays is older than
+`listed_as_parked_copy_max_age_s` (default 900 s)**: offline, the copy may not
+know the car already left, or its refresh stamp is in the future (a clock that
+moved). The age must be a real number of seconds above 0. An exit never
+refuses on this ground.
+
+**Each refusal is reported** on its own route, from the lane's outbox (kept on
+disk with a stay's open and close until the platform takes it, never on
+`GET /v1/lane/events`), so the platform writes its Exceptions row and alert:
+
+```
+POST /api/v1/lane/listed-as-parked
+{"event_id": "…", "occurred_at": "2026-11-28T10:30:00+00:00", "session_id": "s-1",
+ "pictures": [{"picture_ref": "…", "taken_at": "…", "side": null}]}
+```
+
+`session_id` is the open visit the car matched; `pictures` are the pictures
+taken at the refusal, sent on `POST /api/v1/lane/pictures` under this
+`event_id`, each with its `side` (`null` while the lane has one camera).
+Idempotent on `event_id`. A refusal is counted and logged like a refused stay
+action.
+
+**One refusal, one event id.** The same car arming again under the same visit
+is the same refusal episode: the lane reports it under the episode's event id
+(nothing new while the first report is still in its outbox; sent again under
+the same id once taken), so the platform writes no second Exceptions row and
+no second alert. Any arrival that is not that refusal ends the episode. The
+copy's age is read on the lane's own clock.
+
+`listed_as_parked` is a lane reason like `banned`: open vocabulary, so a
+consumer that does not know it escalates.
+
+## Left unpaid: `POST /api/v1/lane/left-unpaid` (the lane to the platform)
+
+A car that LEFT WITH NOTHING PAID. Off until `[lane]
+left_unpaid_events = true`; off, the lane does what it did before. Nothing about
+opening changes on either path. Two causes:
+
+- `crossed_nothing_pending`: the car crossed this EXIT lane's closing loops
+  with nothing pending (no case, no pay, no vend). The lane takes its
+  closing-loop pictures as an entry does. A crossing the camera says no car made
+  records nothing.
+- `left_waiting`: the car left while its exit case still waited to be settled:
+  the case not settled, and the arming loop clear for the lane's whole leave
+  time. `fallback_needs_human` (`needs: "left"`) is still recorded for the
+  person, as before; this is beside it, naming the case and its pictures. A
+  case dropped because a new car armed, or a settled case whose car backed off
+  while the platform was asked, is not a car that left unpaid: neither records
+  this.
+
+The body, one per car, idempotent on `event_id`, from the lane's outbox (kept on
+disk with a stay's open and close, never on `GET /v1/lane/events`, because it
+can carry a plate):
+
+```json
+{"event_id": "…", "occurred_at": "2026-11-28T21:04:05+00:00",
+ "cause": "crossed_nothing_pending", "exit_id": null,
+ "plate": "TST-0000", "plate_region": "FL", "plate_unreadable": false,
+ "descriptor": "…", "color_code": "opvid-colour/1:m:00000000000000f0",
+ "pictures": [{"picture_ref": "…", "taken_at": "…", "side": null}]}
+```
+
+- `exit_id`: the case's, for `left_waiting`; null for `crossed_nothing_pending`,
+  and null for `left_waiting` when the car left before the platform had answered
+  its case (the lane held it on its own).
+- `plate` and `plate_region`: only when read at the lane's confidence; otherwise
+  null, and `plate_unreadable: true`. What was read below the confidence is
+  never sent here.
+- The car's look, each key only when measured, and absent otherwise (never
+  `null`): `descriptor`, `color_code` (the Vehicle ID service's own code,
+  `opvid-colour/…`), `size`, `make`, `model`, `color`.
+- `pictures`: the pictures this names, each by the lane's `picture_ref` (sent
+  on `POST /api/v1/lane/pictures` as always, under this event's `event_id` for
+  `crossed_nothing_pending` and under the case's for `left_waiting`), when it
+  was taken, and its **`side`**: `"front"`, `"back"`, or `null` when the lane
+  does not know. A lane has one camera today and names no side, so every
+  picture is `null`; a second camera lists its pictures beside these
+  with their side, and the shape does not change.
+
+The platform's answer: `2xx` taken (again, for an `event_id` it has). A
+refusal is counted and logged, and the record is **never dropped**: it stays
+queued and is sent again on the next flush, the items behind it going on
+meanwhile, up to 5 refusals in one run (`sync.LEFT_UNPAID_TRIES`); after that it
+waits in the outbox file and is sent again at the next start. While the
+platform cannot be reached it stays queued, as every item does. The one end:
+with `left_unpaid_events` off, a record still in the outbox from when it was on
+and a platform that answers `404` (no such route) is tried once and let go,
+rather than tried again on every start for ever.
+
+
 
 ## The closed sets, in full
 
@@ -1259,7 +1507,8 @@ does adding one to the enum without adding it here.
 - **`vend_blocking`** — the subset of `malfunction_codes` that refuses a
   completion, and the whole of it. Every other code, including every one this
   build measures, does not: they concern the reading and the record, not the
-  barrier. Four of the five are `no_source` today.
+  barrier. Two of the six are `no_source` today, and `vend_relay_fault` is
+  measured only where a gate box drives the relay.
 - **`vend_refusals`** — every member of `contract.VendRefusal`, in the order the
   route applies them. Each arrives as a `409` carrying its name in `code`.
 - **`vend_identity_kinds`** — the identity kinds that route accepts. **One**,
@@ -1299,6 +1548,14 @@ command line is readable by every user on the box for as long as the process
 runs — and it is in that user's shell history afterwards.
 
 There is no flag that turns any of that off.
+
+**Every connection has a deadline, and at most so many are served at once.**
+The request line, the headers and the body must all arrive within ten seconds
+of the connection being taken (`REQUEST_READ_SECONDS`), and the answer is
+written under the same bound; past it the connection is closed unanswered. At
+most 32 connections are served at once (`MAX_CONNECTIONS`); one past that is
+closed at once, unread. A consumer sends its request and reads its answer, and
+reconnects for the next.
 
 ## What is NOT here, stated rather than left to be discovered
 

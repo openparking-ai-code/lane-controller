@@ -77,7 +77,7 @@ from .decision import (
     qr_may_open,
 )
 from .events import EventQueue, LaneEvent
-from .exit_pricing import COVERED, PRICED, price_exit
+from .exit_pricing import CARD_ON_FILE, COVERED, PRICED, price_exit
 from .interfaces import (
     BannedMatcher,
     CameraFeed,
@@ -88,6 +88,7 @@ from .interfaces import (
     QrScanner,
     VehicleIdentifier,
     VehicleIdentity,
+    VendNotSent,
     VendOutput,
 )
 from .loop_watch import LoopWatch
@@ -98,6 +99,8 @@ from .sync import (
     ARMING_INCOMPLETE,
     ARMING_SUPPRESSED,
     ARMING_SUPPRESSION_ENDED,
+    CAUSE_CROSSED_NOTHING_PENDING,
+    CAUSE_LEFT_WAITING,
     CONFIRMED,
     ENTRY_BACKED_OUT,
     ENTRY_CONFIRMED,
@@ -111,6 +114,8 @@ from .sync import (
     EXIT_PENDING,
     EXIT_UNCONFIRMABLE,
     HELD,
+    LEFT_UNPAID,
+    LISTED_AS_PARKED_REFUSAL,
     QR_NOT_LINKED,
     QR_PRESENTED,
     QR_STALE,
@@ -119,6 +124,7 @@ from .sync import (
     REASON_BANNED,
     REASON_CLOSING_LOOP_OCCUPIED,
     REASON_FORWARD,
+    REASON_LISTED_AS_PARKED,
     REASON_LOOP_DRIVER_TIMEOUT,
     REASON_NO_CLOSING_LOOPS,
     REASON_NO_PENDING_ENTRY,
@@ -229,6 +235,12 @@ class DecisionAlreadyCompleted(Exception):
     vend answers it `already_completed`."""
 
 
+class VendUnconfirmed(Exception):
+    """`complete_vend` asked the relay and the relay did not confirm the pulse
+    (`VendNotSent` was not what it raised): the barrier may have opened, so the
+    decision stays completed. The assisted vend answers it `502`."""
+
+
 class LaneController:
     def __init__(
         self,
@@ -257,6 +269,9 @@ class LaneController:
         # client -- and the driver's screen for it. No `exits`: such a car
         # waits for a person, and the gate stays down (`exit_case`).
         self.exits = exits
+        #: A receipt is on the exit display in place of a text that could not
+        #: be sent; cleared at the next arming.
+        self._receipt_on_screen = False
         self.exit_display = exit_display
         #: The one car at this exit whose case is not settled, or None.
         self._exit_case: exit_case.ExitCase | None = None
@@ -276,6 +291,12 @@ class LaneController:
         #: event id of the new case. Carried on a close naming the old case
         #: (`superseding_event`), so the transport can follow a supersede.
         self._ask_again_events: dict[str, str] = {}
+        #: Exit id -> the fee that case handed the reader, when that fee
+        #: carries a validation (`{fee_minor, currency}`, under `_exit_lock`).
+        #: The close of that case carries it as `reader_shown`: the platform
+        #: keeps a held validation only when the close says the reader showed
+        #: the discounted fee. Bounded: the oldest go.
+        self._validated_on_reader: dict[str, dict] = {}
         #: Old exit id -> the case that superseded it, for a close a person's
         #: vend took on the old case while the ask-again was still out.
         self._close_follows: dict[str, str] = {}
@@ -294,6 +315,12 @@ class LaneController:
         # The banned-car comparison (U7f). None: this lane refuses no car as
         # banned, whatever list it holds.
         self.banned_matcher = banned_matcher
+        #: The refusal episode of a car still listed as parked: (the visit it
+        #: matched, the event id its report went under). The same car arming
+        #: again under the same visit is the same refusal, reported under the
+        #: same event id -- no new exception row, no new alert. Ended by any
+        #: arrival that is not that refusal.
+        self._listed_episode: tuple[str, str] | None = None
         self.loop = loop
         self.camera = camera
         self.vend = vend
@@ -371,6 +398,10 @@ class LaneController:
         #: `GET /v1/lane/state` publishes as `decision.completed`, and it is
         #: cleared by the next arrival because a new decision is a new case.
         self.last_decision_completed_at: str | None = None
+        #: The `at` of an `allow` whose pulse CERTAINLY did not happen. The car
+        #: is still there, so that decision can still be completed -- by a
+        #: person's open or a display code, through the vend route -- once.
+        self.allow_not_vended_at: str | None = None
         #: WHAT THE READER WAS LAST TOLD, as `(decision_at, record)`, or `None`
         #: when it was told to show nothing. Set by `show_reader()` whether or
         #: not this lane has a reader, and published on `GET /v1/lane/state` as
@@ -599,6 +630,13 @@ class LaneController:
         self._completion_arming: tuple[str, list] | None = None
         #: The exit case a person's completion took, as `(at, exit_id)`.
         self._completion_exit: tuple[str, str] | None = None
+        #: The price of a held automatic open a person completed, for its
+        #: close, as `(at, exit_pricing)` (`take_completion_pricing`).
+        self._completion_pricing: tuple[str, object] | None = None
+        #: When the transit of a held automatic open a person completed takes
+        #: place, as `(at, exit_at)`: the case's exit time, the one its price
+        #: was made at (`take_completion_transit_at`).
+        self._completion_transit: tuple[str, str] | None = None
         #: The authority that person opened on, for that case's close, as
         #: `(exit_id, authority)`.
         self._let_out_by: tuple[str, str] | None = None
@@ -621,6 +659,9 @@ class LaneController:
         # off the reader after this car's frames are taken and before this
         # car's own fee can reach the reader (`_free_reader`).
         self._drop_exit_case("a new car arrived before the exit was settled")
+        # AND WHATEVER WAS TYPED BEFORE THIS CAR ARRIVED IS NOT THIS CAR'S: the
+        # keypad's receipt phone and entry time are drained and thrown away.
+        self._discard_exit_input()
 
         frames = self.camera.grab(self.config.camera.frames_per_read)
         self.events.record("frames_captured", lane, count=len(frames), camera=self.camera.camera_id)
@@ -658,6 +699,9 @@ class LaneController:
             confidence_threshold=self.config.confidence_threshold,
             direction=self.config.direction,
             day_at=self.now(),
+            # NO RECORD, NO OPENING: whether the camera handed the lane a
+            # picture of this car (`decision._decide_entry`).
+            pictured=any(frame.image_bytes for frame in frames),
         )
         # THE QR SEAM: a refusal `qr_may_open` names stays a refusal here. A
         # registration QR the driver then scans is read on the idle turns that
@@ -668,6 +712,18 @@ class LaneController:
             # under its own reason. The driver who presses help is told the
             # car was not admitted -- the line every refusal gets.
             decision = Decision(outcome=Outcome.DENY, reason=REASON_BANNED, identity=identity)
+        listed = self._listed_as_parked(identity) if decision.should_vend else None
+        if listed is not None:
+            # STILL LISTED AS PARKED: an open stay in the copy
+            # whose plate and look are this car's. The gate stays shut; the
+            # screen says what every refusal says, and the reason is said only
+            # at the intercom. Never a refusal a QR may open (`qr_may_open`).
+            decision = Decision(
+                outcome=Outcome.DENY, reason=REASON_LISTED_AS_PARKED, identity=identity
+            )
+            self._report_listed_as_parked(lane, listed, frames)
+        else:
+            self._listed_episode = None
         if self.config.direction == "exit" and decision.should_vend and identity.plate:
             # THE EXIT'S LOCAL DECISION, BEFORE THE BARRIER MOVES: covered from
             # the cache, priced on the box, or said to be unpriceable here --
@@ -675,8 +731,12 @@ class LaneController:
             # network (`exit_pricing`). The vend below does not wait on it in
             # the sense that matters: it takes microseconds, and it is what
             # the fee on the screens will be read from.
+            same_look = None
             decision = replace(
-                decision, exit_pricing=price_exit(identity.plate, self.cache, now=self.now())
+                decision,
+                exit_pricing=price_exit(
+                    identity.plate, self.cache, now=self.now(), same_look=same_look,
+                ),
             )
         case = None
         if self.config.direction == "exit":
@@ -727,6 +787,7 @@ class LaneController:
         # vend": the second vend a caller can legitimately get is the one that
         # belongs to the second car.
         self.last_decision_completed_at = None
+        self.allow_not_vended_at = None
         self.last_read_ref = identity.read_ref
         self.last_cause = identity.unavailable.value if identity.unavailable else None
         # A refused car's arming read is held until the next arrival, for the
@@ -759,11 +820,29 @@ class LaneController:
             return decision
 
         if decision.should_vend:
-            self.vend.vend(decision.reason)
+            try:
+                self.vend.vend(decision.reason)
+            except VendNotSent:
+                # THE RELAY CERTAINLY DID NOT MOVE. The car is still there, so
+                # the decision is held for the vend route, the same as the
+                # person's open gives its claim back -- and AT AN EXIT ITS CASE
+                # GOES BACK to the lane, as `_give_back` gives it: the next
+                # turn, or a person's open, lets the car out against it. One
+                # the relay did not CONFIRM raises past here: the barrier may
+                # have opened, and that decision stays used.
+                self._hold_the_allow(case)
+                raise
             self.events.record("vended", lane, reason=decision.reason)
+            if case is not None:
+                # Settled on its first answer and let out: nothing to cancel.
+                self._cancels.unmark(case.exit_id)
             if case is not None and self.exits is not None:
                 # After the barrier: the receipt is a network call.
                 exit_case.send_receipt(case, self.exits, self.exit_display)
+                self._receipt_on_screen = self._receipt_on_screen or case.receipt_on_screen
+            if case is not None:
+                # The case ends here: nothing typed for it is read for another.
+                self._discard_exit_input()
 
             # The vend is where the ticket comes out, and the ticket is NOT the
             # entry. What goes on the queue here is a PENDING entry; the loops
@@ -909,11 +988,23 @@ class LaneController:
         # DECISION IS CLAIMED HERE, under the lock the case's own opening
         # takes: the route checked `completed` without it, and a case that
         # settled in between has already moved the barrier for this car.
+        claimed = to_iso(self._clock())
         with self._exit_lock:
             if self.last_decision_completed_at is not None:
                 raise DecisionAlreadyCompleted(self.last_decision_completed_at)
-            self.last_decision_completed_at = to_iso(self._clock())
+            self.last_decision_completed_at = claimed
+            # A HELD AUTOMATIC OPEN (`allow_held`): the lane's own decision,
+            # which the relay never took. A person completing it lets the car
+            # out as that open would have: the decision's price on the close,
+            # and its case, settled, let out -- the receipt sent, nothing
+            # cancelled.
+            held = self.allow_held()
+            held_pricing = self.last_decision.exit_pricing if held else None
             case, self._exit_case = self._exit_case, None
+            # A `/pay` still on the network for it: its cancel is queued when
+            # that step ends, however it ends (`_after_step`), never asked
+            # ahead of the `/pay`.
+            paying = case is not None and case.pay_in_flight
             if case is not None:
                 case.taken = True
         # FIRST, and before anything moves. Held on the controller as well as
@@ -922,7 +1013,23 @@ class LaneController:
         self.last_assisted = dict(assisted)
         self.events.record("assisted_identity", lane, **assisted)
 
-        self.vend.vend(authorised_by)
+        try:
+            self.vend.vend(authorised_by)
+        except VendNotSent:
+            # THE RELAY CERTAINLY DID NOT MOVE: the claim goes back, so the
+            # person's retry opens once the fault is fixed.
+            self._give_back(claimed, case)
+            raise
+        except Exception as exc:
+            # SENT, AND NOT CONFIRMED: the barrier may have opened, and one
+            # decision is never two vends. The claim stays.
+            log.error(
+                "lane %s: the relay did not confirm the person's open (%s); the barrier MAY "
+                "HAVE OPENED, so the decision stays completed: check the barrier",
+                lane,
+                type(exc).__name__,
+            )
+            raise VendUnconfirmed(type(exc).__name__) from exc
         self.events.record("vended", lane, reason=authorised_by)
 
         at = to_iso(self._clock())
@@ -934,6 +1041,17 @@ class LaneController:
         # The case the person took is named on this car's close
         # (`take_completion_exit_id`), and its payment comes off the reader.
         self._completion_exit = (at, case.exit_id) if case is not None and case.exit_id else None
+        self._completion_pricing = (at, held_pricing) if held_pricing is not None else None
+        # A held open's close is the car's close, AT THE CASE'S EXIT TIME as
+        # the lane's own open would have closed it (`handle_arrival`,
+        # `_let_out`): the price was made at that time, and the platform's
+        # reconciler compares the two to the millisecond.
+        held_exit_at = (
+            (case.exit_at if case is not None else None)
+            or getattr(held_pricing, "exit_at", None)
+        ) if held else None
+        transit_at = held_exit_at or at
+        self._completion_transit = (at, transit_at) if transit_at != at else None
         # And the authority the person opened on rides that close as
         # `let_out_by`, when the platform takes it (`LET_OUT_AUTHORITIES`).
         # The lane holds no name for the person: only this authority.
@@ -944,11 +1062,16 @@ class LaneController:
             else None
         )
         self.last_decision_completed_at = at
-        self.begin_transit(identity, at)
-        if case is not None:
-            self._cancel_on_reader(case)
+        self.begin_transit(identity, transit_at)
+        if case is not None and held:
+            self._held_case_let_out(case)
+        elif case is not None:
+            if not paying:
+                self._cancel_on_reader(case)
             if self.exit_display is not None:
                 self.exit_display.show_exit(None)
+            # Taken by a person: nothing typed for it is read for another car.
+            self._discard_exit_input()
 
         # AND THE RECORD LEAVES THE BOX, exactly as `handle_arrival` ends.
         # `EventQueue.record` appends to two in-memory deques and nothing else;
@@ -998,6 +1121,9 @@ class LaneController:
             pricing = decision.exit_pricing
             if pricing is not None and (
                 pricing.status == COVERED or (pricing.status == PRICED and pricing.fee_minor == 0)
+                # A card-on-file car opens with nothing asked at the reader; the
+                # platform charges its card after it is out.
+                or pricing.status == CARD_ON_FILE
             ):
                 return decision, None
             why = pricing.status if pricing is not None else "no plate to price"
@@ -1010,6 +1136,9 @@ class LaneController:
             identity.unavailable is None
             and identity.confidence >= self.config.confidence_threshold
         )
+        # THE LOOK CHECK ON AND NOT RUN for this car: no pricing, so no
+        # look was compared. A platform's "covered" is a person's then.
+        look_unchecked = False
         case = exit_case.ExitCase(
             event_id=str(uuid.uuid4()),
             exit_at=getattr(pricing, "exit_at", None) or to_iso(self._clock()),
@@ -1017,10 +1146,13 @@ class LaneController:
             pricing=pricing,
             fields=exit_case.id_fields(identity, plate_confident=confident),
             session_id=exit_case.named_stay(pricing),
+            on_pay=self._mark_on_reader,
+            look_unchecked=look_unchecked,
         )
         # THE PICTURES THE PICKER IS SHOWN of this car at this exit, kept
-        # under the case's own event and sent before the case is opened.
-        self.events.queue_pictures(case.event_id, frames)
+        # under the case's own event and sent before the case is opened. The
+        # listing stays on the case: a car that leaves unsettled names them.
+        case.pictures = tuple(self.events.queue_pictures_listed(case.event_id, frames))
         self.deliver()
         # The last car's payment off the reader before this car's can go on.
         self._free_reader()
@@ -1061,7 +1193,22 @@ class LaneController:
             )
             if case.sent_at is not None:
                 self._reader_case = case.exit_id
+                self._keep_validated_fee(case)
         return case.outcome
+
+    def _keep_validated_fee(self, case: exit_case.ExitCase) -> None:
+        """The fee this case handed the reader, kept for its close when it
+        carries a validation (`_validated_on_reader`)."""
+        if case.exit_id is None or case.reader_fee is None:
+            return
+        with self._exit_lock:
+            if not exit_case.carries_validation(case):
+                # A fee without the line: nothing discounted is kept for it.
+                self._validated_on_reader.pop(case.exit_id, None)
+                return
+            self._validated_on_reader[case.exit_id] = dict(case.reader_fee)
+            while len(self._validated_on_reader) > 100:  # bounded: the oldest go
+                self._validated_on_reader.pop(next(iter(self._validated_on_reader)))
 
     #: Why a settled case was dropped rather than opened for.
     _LEFT_DURING_CALL = (
@@ -1075,18 +1222,26 @@ class LaneController:
         watch = exit_case.LoopWatch(self.loop, self._clock).start()
         try:
             settled = self._step(case) == exit_case.SETTLED
+            exit_case.count_held(case, self.cache.lane_id)
         finally:
-            watch.stop()
-        self._after_step(case)
+            try:
+                watch.stop()
+            finally:
+                # HOWEVER THE STEP ENDED: answered, or raised by something the
+                # client does not map (an answer cut off, or one that is not
+                # JSON). A person's vend that found this case's `/pay` on the
+                # network left its cancel to here, and nothing else asks it.
+                self._after_step(case)
         return settled, watch
 
     def _after_step(self, case: exit_case.ExitCase) -> None:
         """A case a person took WHILE its step was on the network: if the step
         handed its fee to the reader anyway, that payment's cancel is queued
         -- no fee stays on the reader for a car that has left. (A fee handed
-        over before the person took the case is cancelled by their vend.)"""
+        over before the person took the case is cancelled by their vend.)
+        Called however the step ended, a step that raised included."""
         with self._exit_lock:
-            queue = case.taken and case.sent_at is not None
+            queue = case.taken and case.may_be_on_reader
         if queue:
             self._cancel_on_reader(case)
 
@@ -1188,29 +1343,108 @@ class LaneController:
         The loop is read before the lock is taken; the decision is made under
         it."""
         there = self._still_there(watch)
+        claimed = to_iso(self._clock())
         with self._exit_lock:
             if self._exit_case is not case:
                 # A person at the lane opened for this car first.
                 return
             if there:
                 self._exit_case = None
-                self.last_decision_completed_at = to_iso(self._clock())
+                self.last_decision_completed_at = claimed
         if not there:
             self._leave_exit_case(self._LEFT_DURING_CALL)
             return
         lane = self.config.lane_id
         reason = f"the exit is settled: {case.why}"
-        self.vend.vend(reason)
+        try:
+            self.vend.vend(reason)
+        except VendNotSent:
+            # Certainly not opened: the case and the decision go back, so a
+            # person -- or the case itself -- can open once the fault is fixed.
+            self._give_back(claimed, case)
+            raise
+        except Exception as exc:
+            log.error(
+                "lane %s: the relay did not confirm the settled exit's open (%s); the "
+                "barrier MAY HAVE OPENED, so the decision stays completed: check the barrier",
+                lane,
+                type(exc).__name__,
+            )
+            raise
         self.events.record("vended", lane, reason=reason, exit_id=case.exit_id)
+        # Settled and let out: nothing of this case's is left to cancel.
+        self._cancels.unmark(case.exit_id)
         if self.exits is not None:
             # After the barrier: the receipt is a network call.
             exit_case.send_receipt(case, self.exits, self.exit_display)
-        if self.exit_display is not None:
+        if case.receipt_on_screen:
+            # The receipt is on the screen in place of a text that could not
+            # be sent: it stays there for the driver, and is cleared when the
+            # lane next arms (`_arm`) or shows something else.
+            self._receipt_on_screen = True
+        elif self.exit_display is not None:
             self.exit_display.show_exit(None)
+        # Let out: nothing typed for this case is read for another car.
+        self._discard_exit_input()
         self._settle_transit(
             case.identity, case.exit_at, exit_pricing=case.pricing, exit_id=case.exit_id
         )
         self.deliver()
+
+    def _held_case_let_out(self, case: exit_case.ExitCase) -> None:
+        """A held automatic open's case, settled, that a person let out: as the
+        lane's own open lets one out (`_let_out`) -- nothing of it is
+        cancelled, and the receipt goes."""
+        self._cancels.unmark(case.exit_id)
+        if self.exits is not None:
+            exit_case.send_receipt(case, self.exits, self.exit_display)
+        if case.receipt_on_screen:
+            self._receipt_on_screen = True
+        elif self.exit_display is not None:
+            self.exit_display.show_exit(None)
+        self._discard_exit_input()
+
+    def _hold_the_allow(self, case: exit_case.ExitCase | None = None) -> None:
+        """An automatic open whose pulse certainly did not happen: held, so the
+        vend route can complete it once; and its exit case, settled, back with
+        the lane, as `_give_back` gives one back, so the next turn or a
+        person's open lets the car out against it."""
+        with self._exit_lock:
+            self.allow_not_vended_at = self.last_decision_at
+            if case is not None and self._exit_case is None:
+                case.taken = False
+                self._exit_case = case
+        log.error(
+            "lane %s: the automatic open did not reach the relay, so nothing opened; the "
+            "decision is held for a person's open",
+            self.config.lane_id,
+        )
+
+    def allow_held(self) -> bool:
+        """Whether the last decision is an `allow` whose pulse certainly did not
+        happen, and so can still be completed."""
+        return (
+            self.allow_not_vended_at is not None
+            and self.allow_not_vended_at == self.last_decision_at
+        )
+
+    def _give_back(self, claimed: str, case: exit_case.ExitCase | None) -> None:
+        """A vend whose relay CERTAINLY did not move gives its claim back: the
+        decision is completable again and the exit case is the lane's again,
+        so a person's retry, or the case's own opening, can open once the fault
+        is fixed. Only this vend's own claim is undone: a decision completed,
+        or a case taken up, since then is left as it is."""
+        with self._exit_lock:
+            if self.last_decision_completed_at == claimed:
+                self.last_decision_completed_at = None
+            if case is not None and self._exit_case is None:
+                case.taken = False
+                self._exit_case = case
+        log.error(
+            "lane %s: the relay did not move; the decision is given back, and a person can "
+            "try again once the fault is fixed",
+            self.config.lane_id,
+        )
 
     def observe_exit_case(self) -> None:
         """On an idle turn: the waiting case, while its car is on the arming
@@ -1234,7 +1468,9 @@ class LaneController:
             if case.clear_since is None:
                 case.clear_since = now
             if now - case.clear_since >= exit_case.EXIT_LEFT_SECONDS:
-                self._leave_exit_case("the car left the exit before it was settled")
+                self._leave_exit_case(
+                    "the car left the exit before it was settled", car_left=True
+                )
             return
         if case.clear_since is not None:
             cleared_for, case.clear_since = now - case.clear_since, None
@@ -1248,20 +1484,27 @@ class LaneController:
             self._retry_waiting_qr(case)
             if self._exit_case is not case:
                 return
+        if case.validation_ask_again:
+            self._validation_asks_case_again(case)
+            if self._exit_case is not case:
+                return
         self._advance_exit_case(case)
 
-    def _leave_exit_case(self, reason: str) -> None:
+    def _leave_exit_case(self, reason: str, *, car_left: bool = False) -> None:
         """Drop the waiting case, if any, and take its payment off the reader."""
-        self._drop_exit_case(reason)
+        self._drop_exit_case(reason, car_left=car_left)
         self._free_reader()
         self.deliver()
 
-    def _drop_exit_case(self, reason: str) -> None:
+    def _drop_exit_case(self, reason: str, *, car_left: bool = False) -> None:
         """Drop the waiting case, if any, and say so: the platform keeps it for
         a person, and nothing opens for it here. A case that handed its fee to
         the reader is held for `_free_reader`, which takes its payment off
         through the platform; the lane drives the reader only when it never
-        did."""
+        did. `car_left`: the car is gone from the exit (the arming loop clear
+        for `EXIT_LEFT_SECONDS`) -- the one drop that is a car that left
+        unpaid. A new car arming, or a settled case whose car backed off while
+        the platform was asked, is not."""
         with self._exit_lock:
             case, self._exit_case = self._exit_case, None
         if case is None:
@@ -1274,12 +1517,32 @@ class LaneController:
             exit_id=case.exit_id,
             needs="left",
         )
+        if self.config.left_unpaid_events and car_left:
+            # The car left while its case still waited. Its
+            # pictures were kept under the case's own event; this names them.
+            # Only a car that really left (`car_left`). Its case is unsettled
+            # by construction: a case answered settled is let out on that
+            # answer, or dropped without `car_left` when its car had backed
+            # off (`_let_out`), so no settled case reaches here as left.
+            self.events.record(
+                LEFT_UNPAID,
+                self.config.lane_id,
+                **self._left_unpaid_detail(
+                    case.identity, CAUSE_LEFT_WAITING, list(case.pictures), exit_id=case.exit_id
+                ),
+            )
         if self.exit_display is not None:
             self.exit_display.show_exit(None)
+        # Dropped: nothing typed for this case is read for another car.
+        self._discard_exit_input()
         if case.sent_at is None:
             self.show_reader(None)
-            return
-        self._note_exit_screen(None)
+            if not case.may_be_on_reader:
+                return
+            # A `/pay` WHOSE ANSWER WAS LOST may still have put the fee on the
+            # reader: its cancel is queued like a handed-over one's.
+        else:
+            self._note_exit_screen(None)
         self._free_reader()
         self._left_on_reader = case
 
@@ -1301,11 +1564,44 @@ class LaneController:
         time, so the lane's thread never waits on a cancel (it used to ask the
         first one itself, up to the client's timeout). A bare controller asks
         it now, inline (`deliver`). Until it is confirmed, no other case's fee
-        is handed to the reader (`ExitCase.fee_held`)."""
-        if self.exits is None or case.exit_id is None or case.sent_at is None:
+        is handed to the reader (`ExitCase.fee_held`). A case whose `/pay`
+        went unanswered counts as handed over (`ExitCase.may_be_on_reader`)."""
+        if self.exits is None or case.exit_id is None or not case.may_be_on_reader:
             return
         self._cancels.add(case.exit_id)
         self.deliver()
+
+    def _discard_exit_input(self) -> None:
+        """Drain the exit display's keypad -- the receipt phone and the entry
+        time -- and throw both away. Called when a case ends (let out, taken
+        by a person, dropped) and when a new car arrives, so what one driver
+        typed is never read for another car's case: a phone typed for a car
+        that left unpaid never receives the next driver's receipt. The values
+        are read and dropped here, never logged or kept. A display that raises
+        costs its own input and nothing else."""
+        display = self.exit_display
+        if display is None:
+            return
+        for read in (display.receipt_phone, display.entry_time):
+            try:
+                read()
+            except Exception:  # noqa: BLE001 -- a keypad may not stop the lane
+                log.warning("the exit display's keypad could not be drained; the lane goes on")
+
+    def _mark_on_reader(self, case: exit_case.ExitCase) -> bool:
+        """Before a case's `/pay` goes: its fee may be on the reader from now
+        on, and that is kept on disk first, so a let-go -- or a restart --
+        asks its cancel even if the answer is lost (`PendingCancels.mark`).
+        The disk is waited on outside the lock; then, under it, a case a
+        person has taken meanwhile gets no `/pay` (False), and any other is
+        marked as paying, so a person who takes it now leaves the cancel to
+        the end of the step."""
+        self._cancels.mark(case.exit_id)
+        with self._exit_lock:
+            if case.taken:
+                return False
+            case.pay_in_flight = True
+            return True
 
     def retry_cancels(self) -> int:
         """Ask the platform again for every pending cancel that is due, until
@@ -1407,11 +1703,12 @@ class LaneController:
         this controller. Neither is a plate on the events this writes, nor in
         a log line.
 
-        A person's completion (`POST /v1/lane/vend`) of the same refusal at
-        the same moment is checked against once more, just before the relay,
-        by `last_decision_completed_at`; the vend route checks the same value
-        on its own thread, so two completions in the same instant are not
-        excluded by a lock. Stated, not guarded.
+        A person's completion (`POST /v1/lane/vend`) of the same refusal is
+        excluded by the claim: the QR's open claims the decision BEFORE the
+        relay, under the lock a person's open claims it with, so one of the two
+        opens and the other is refused. A pulse that certainly did not happen
+        gives the claim back; one the relay did not confirm keeps it, because
+        the barrier may have opened -- never a second pulse for one refusal.
         """
         if self.qr_scanner is None:
             return None
@@ -1535,7 +1832,27 @@ class LaneController:
             # the exit is settled, and only through the one opener
             # (`_let_out`). The QR settles the car's case instead.
             return self._qr_settles_exit_case(qr_fields, cleared_for=exit_clear)
-        self.vend.vend(REASON_QR_OPENED)
+        claimed = self._claim_for_qr()
+        if claimed is None:
+            log.warning(
+                "lane %s: a QR was answered for a refusal already completed; not vended", lane
+            )
+            return None
+        try:
+            self.vend.vend(REASON_QR_OPENED)
+        except VendNotSent:
+            # Certainly not opened: the refusal goes back, for a person -- or
+            # the same QR scanned again -- once the fault is fixed.
+            self._give_back(claimed, None)
+            raise
+        except Exception as exc:
+            log.error(
+                "lane %s: the relay did not confirm the QR's open (%s); the barrier MAY HAVE "
+                "OPENED, so the decision stays completed: check the barrier",
+                lane,
+                type(exc).__name__,
+            )
+            raise
         vended = self.events.record(
             "vended", lane, reason=REASON_QR_OPENED,
             **({"qr_passed_by": passed_by} if passed_by else {}),
@@ -1560,6 +1877,17 @@ class LaneController:
         self._settle_transit(identity, at, exit_pricing=None, arming=arming)
         self.deliver()
         return opened
+
+    def _claim_for_qr(self) -> str | None:
+        """Claim the refusal a QR is about to open, under the lock a person's
+        open claims it with: the claim's time, or None when it was completed
+        meanwhile."""
+        claimed = to_iso(self._clock())
+        with self._exit_lock:
+            if self.last_decision_completed_at is not None:
+                return None
+            self.last_decision_completed_at = claimed
+        return claimed
 
     def _exit_clear_now(self) -> float | None:
         """At an exit, how long the waiting case's loop had read clear when
@@ -1662,6 +1990,10 @@ class LaneController:
             fields=case.fields,
             session_id=stay,
             qr_used=case.qr_used | {key},
+            on_pay=self._mark_on_reader,
+            # THE LOOK CHECK'S SAY CARRIES OVER: the same car, the same look
+            # (or none compared), so a covered QR still leaves it to a person.
+            look_unchecked=case.look_unchecked,
         )
         try:
             opened = self._open_superseding(case, fresh, qr_fields, key)
@@ -1685,16 +2017,22 @@ class LaneController:
         self._advance_exit_case(fresh)
         return None
 
-    def _open_superseding(self, case, fresh, qr_fields: dict | None, key: str) -> bool:
+    def _open_superseding(
+        self, case, fresh, qr_fields: dict | None, key: str, *,
+        because: str = exit_case.ASKED_FOR_QR,
+    ) -> bool:
         """Open `fresh` on the platform -- the pictures under its own event
         first -- and only then make it the car's case, if the old one still
-        is. True when it became the car's case."""
-        self.events.queue_pictures(fresh.event_id, self._take_pictures(REFUSED_PICTURES))
+        is. True when it became the car's case. `because`: a covered QR, or a
+        validation held for the stay (`_validation_asks_case_again`), which
+        waits out and lets go on its own fields and tells nobody of a refusal."""
+        taken = self._take_pictures(REFUSED_PICTURES)
+        self.events.queue_pictures(fresh.event_id, taken)
         self.deliver()
         try:
             answer = self.exits.open_exit(
                 event_id=fresh.event_id, exit_at=fresh.exit_at, session_id=fresh.session_id,
-                id_fields=fresh.fields,
+                id_fields=fresh.fields, **exit_case._look_kwargs(fresh),
             )
             if answer.get("event_id") != fresh.event_id or not answer.get("id"):
                 raise PlatformRejected(None, "the platform answered another case",
@@ -1702,6 +2040,19 @@ class LaneController:
         except PlatformUnreachable:
             # A card being authorised on the old case (503 `payment_unsettled`),
             # or the platform out of reach: waited out, telling nobody.
+            if because == exit_case.ASKED_FOR_VALIDATION:
+                with self._exit_lock:
+                    if case.validation_retries < exit_case.EXIT_QR_RETRIES:
+                        case.validation_retry_at = self._clock() + exit_case.EXIT_QR_RETRY_SECONDS
+                        case.validation_retries += 1
+                        log.info("lane %s: the platform could not ask the case again yet",
+                                 self.config.lane_id)
+                        return False
+                    case.validation_ask_again = False
+                    case.validation_retry_at = None
+                    case.validation_not_applied = True
+                self._validation_not_applied("the platform could not ask the case again")
+                return False
             with self._exit_lock:
                 if self._exit_case is case and case.qr_retries < exit_case.EXIT_QR_RETRIES:
                     case.qr_waiting = qr_fields or {}
@@ -1713,6 +2064,14 @@ class LaneController:
                      "again shortly", self.config.lane_id)
             return False
         except PlatformRejected as err:
+            if because == exit_case.ASKED_FOR_VALIDATION:
+                with self._exit_lock:
+                    case.validation_ask_again = False
+                    case.validation_retry_at = None
+                    case.validation_not_applied = True
+                self._validation_not_applied(
+                    f"the platform refused to ask the case again ({err.code or err.status})")
+                return False
             with self._exit_lock:
                 case.qr_waiting = None
                 case.qr_used = case.qr_used | {key}
@@ -1727,6 +2086,7 @@ class LaneController:
             mine = self._exit_case is case
             if mine:
                 case.qr_waiting = None
+                case.validation_ask_again = False
                 self._exit_case = fresh
                 self._ask_again_events.pop(case.exit_id, None)
             elif case.taken and case.exit_id is not None:
@@ -1742,6 +2102,95 @@ class LaneController:
                 if held is not None and held[0] == case.exit_id:
                     self._let_out_by = (fresh.exit_id, held[1])
         return mine
+
+    def _validation_asks_case_again(self, case) -> None:
+        """A validation held for the waiting car's stay that its case's fee
+        does not carry yet (`exit_case.claim_typed_phone`): the case is asked
+        again as the same stay, and the platform prices the new case with the
+        validation -- its fee the lowered one, the old case's payment canceled
+        and off the reader first, as a covered QR asks it
+        (`_qr_settles_exit_case`). The same rules, word for word: never while
+        the old case is paid (the card won: the fee stands, nothing more is
+        asked, and the platform's close gives the claim back); a card being
+        authorised (503 `payment_unsettled`) or a platform out of reach is
+        waited out, every `EXIT_QR_RETRY_SECONDS` and at most
+        `EXIT_QR_RETRIES` times, then let go quietly -- the case goes on as it
+        was; the rolled-on car is dropped before this is reached
+        (`observe_exit_case`); and a person's vend waiting takes the case the
+        car is really on. A refusal calls no person: the case goes on as priced,
+        and a warning says plainly that the validation is not on the fee."""
+        if case.validation_retry_at is not None and self._clock() < case.validation_retry_at:
+            return
+        with self._exit_lock:
+            if self._exit_case is not case or case.taken or not case.validation_ask_again:
+                return
+            stay = exit_case.stay_of(case)
+            if exit_case.payment_status(case) not in exit_case.SUPERSEDE_PAYMENTS or stay is None:
+                # A card is on this fee, or was: a fee being taken is never lowered.
+                case.validation_ask_again = False
+                case.validation_retry_at = None
+                case.validation_not_applied = True
+                not_applied = True
+            else:
+                not_applied = False
+                if case.validation_fresh_event is None:
+                    if case.validation_asked_again:
+                        # ONCE PER VALIDATION: this car's case was asked again
+                        # for one already.
+                        case.validation_ask_again = False
+                        return
+                    case.validation_fresh_event = str(uuid.uuid4())
+                    case.validation_asked_again = True
+                self._supersede_idle.clear()
+                fresh_event = case.validation_fresh_event
+                if case.exit_id is not None:
+                    self._ask_again_events[case.exit_id] = fresh_event
+                    while len(self._ask_again_events) > 100:  # bounded: the oldest go
+                        self._ask_again_events.pop(next(iter(self._ask_again_events)))
+        if not_applied:
+            self._validation_not_applied("a card is already on the fee, or the case names no stay")
+            return
+        fresh = exit_case.ExitCase(
+            event_id=fresh_event,
+            exit_at=case.exit_at,
+            identity=case.identity,
+            pricing=case.pricing,
+            fields=case.fields,
+            session_id=stay,
+            qr_used=case.qr_used,
+            on_pay=self._mark_on_reader,
+            # The driver's number goes with the car: the receipt's, in memory.
+            typed_phone=case.typed_phone,
+            validated_phone=case.validated_phone,
+            validation=case.validation,
+            # Asked again once: a later held answer on the new case asks nothing.
+            validation_asked_again=True,
+        )
+        try:
+            opened = self._open_superseding(
+                case, fresh, None, "", because=exit_case.ASKED_FOR_VALIDATION
+            )
+            with self._exit_lock:
+                person_waiting = self._vends_waiting > 0
+        finally:
+            self._supersede_idle.set()
+        if not opened:
+            return
+        # THE OLD CASE'S PAYMENT, off the reader: its cancel queued here and
+        # asked off this thread until the platform confirms it.
+        self._cancel_on_reader(case)
+        if self._reader_case == case.exit_id:
+            self._reader_case = None
+        # A person's vend waiting takes the case the car is on: not stepped here.
+        if not person_waiting:
+            self._advance_exit_case(fresh)
+
+    def _validation_not_applied(self, why: str) -> None:
+        """Say plainly that a held validation is not on the fee: the fee
+        stays as priced. No number is named."""
+        log.warning("lane %s: a validation is held but is not on the fee (%s); the fee stays "
+                    "as priced and the platform gives the validation back at the close",
+                    self.config.lane_id, why)
 
     def _supersede_wait_seconds(self) -> float:
         """How long a person's vend waits for a QR's ask-again on the network:
@@ -2092,10 +2541,8 @@ class LaneController:
             if opened is not None:
                 # The arming read's frames, and at the closing loop the car
                 # that confirmed the entry.
-                self.events.queue_pictures(
-                    opened.event_id,
-                    [*arming, *between, *self._take_pictures(CLOSING_PICTURES)],
-                )
+                kept = [*arming, *between, *self._take_pictures(CLOSING_PICTURES)]
+                self.events.queue_pictures(opened.event_id, kept)
             return
 
         if self._refutes(crossing):
@@ -2372,6 +2819,8 @@ class LaneController:
             )
             return None
         if self.config.direction != "entry":
+            if self.config.left_unpaid_events:
+                return self._left_unpaid_crossing(lane)
             log.warning(
                 "lane %s: a vehicle crossed this EXIT lane's loops with nothing pending; "
                 "a stay left unbilled, and no event kind names it yet",
@@ -2445,6 +2894,54 @@ class LaneController:
             self.events.queue_pictures(unadmitted.event_id, frames)
         self._unadmitted_leaves_the_box()
         return ENTRY_UNADMITTED
+
+    def _left_unpaid_crossing(self, lane: str) -> str | None:
+        """A car crossed this EXIT lane's loops with nothing
+        pending. Pictures at the closing loop, as an entry takes them, and the
+        car's identity from them; recorded `left_unpaid` with the pictures
+        listed by side. Nothing about opening changes: nothing was open. A
+        crossing the camera says no car made records nothing."""
+        frames = self._take_pictures(CLOSING_PICTURES)
+        identity = self._crossing_identity(frames)
+        if identity is None:
+            log.info("lane %s: the exit loops crossed with no car in the pictures; "
+                     "not recorded", lane)
+            return None
+        log.warning("lane %s: a car crossed this EXIT lane's loops with nothing pending; "
+                    "recorded as left unpaid", lane)
+        event_id = str(uuid.uuid4())
+        listing = self.events.queue_pictures_listed(event_id, frames, side=self._camera_side())
+        self.events.record_as(
+            event_id, LEFT_UNPAID, lane,
+            **self._left_unpaid_detail(identity, CAUSE_CROSSED_NOTHING_PENDING, listing),
+        )
+        self._unadmitted_leaves_the_box()
+        return LEFT_UNPAID
+
+    def _camera_side(self) -> str | None:
+        """Which end of the car this lane's camera sees. One camera today, and
+        it names no side (a second camera would name its side): None, "not known"."""
+        return None
+
+    def _left_unpaid_detail(self, identity, cause: str, pictures: list, *, exit_id=None) -> dict:
+        """What a `left_unpaid` says (docs/CONTRACT.md "Left unpaid"): the
+        cause, the case where there was one, the plate ONLY when read at the
+        lane's confidence, the car's look as measured, and the pictures by side."""
+        read = plate_read(identity, self.config.confidence_threshold) if identity else None
+        look = {
+            name: getattr(identity, name, None)
+            for name in ("descriptor", "color_code", "size", "make", "model", "color")
+        } if identity is not None else {}
+        return {
+            "cause": cause,
+            "exit_id": exit_id,
+            "plate": read or None,
+            "plate_region": (identity.plate_region or None)
+            if read and identity is not None else None,
+            "plate_unreadable": not read,
+            **{k: v for k, v in look.items() if v is not None},
+            "pictures": pictures,
+        }
 
     def _unadmitted_leaves_the_box(self) -> None:
         """Flush, exactly as every other path that writes a record ends.
@@ -2633,6 +3130,7 @@ class LaneController:
         else:
             self._drain()
 
+
     def _take_pictures(self, count: int) -> list:
         """`count` frames from the lane's camera, to keep with an entry (U7f).
         A camera that fails costs the pictures, never the transit."""
@@ -2764,6 +3262,14 @@ class LaneController:
             return []
         return self._take_held_arming()
 
+    @property
+    def covers_held(self) -> dict[str, int]:
+        """The look check's held covers at this lane: cases whose platform
+        "covered" a person decides instead, by why (`look_refused`,
+        `look_unchecked`)."""
+        return exit_case.covers_held(self.cache.lane_id)
+
+
     def _same_look(self, refused, identity) -> bool:
         """Whether two reads' appearance descriptors are one car's, by the
         identity service's comparison -- the banned list's. False when it is
@@ -2781,6 +3287,23 @@ class LaneController:
             log.exception("lane %s: comparing a crossing with the refused car failed",
                           self.config.lane_id)
             return False
+
+    def take_completion_transit_at(self, at: str) -> str:
+        """When the transit of a person's completion at `at` takes place: the
+        held open's own exit time for a held automatic open, `at` otherwise --
+        taken once."""
+        held, self._completion_transit = self._completion_transit, None
+        if held is None or held[0] != at:
+            return at
+        return held[1]
+
+    def take_completion_pricing(self, at: str):
+        """The price of the held automatic open a person's completion at `at`
+        let out, for that transit's close -- taken once, like the case."""
+        held, self._completion_pricing = self._completion_pricing, None
+        if held is None or held[0] != at:
+            return None
+        return held[1]
 
     def take_completion_exit_id(self, at: str) -> str | None:
         """The exit case a person's completion took, for the close of the
@@ -2839,6 +3362,84 @@ class LaneController:
             return False
         self._late_taken_for = self.transit_since
         return True
+
+    def _listed_as_parked(self, identity) -> str | None:
+        """The open stay an arriving car is still listed under, at an entry; None
+        for every other car.
+
+        Only with `[lane] listed_as_parked_check` on, at an ENTRY, for a plate
+        read at the lane's confidence. The copy's open stays under that plate
+        whose entry look (`entry_descriptor`) the identity service says is this
+        car's. NOTHING is refused on this ground when: the car has no look read,
+        no stay has an entry look, the comparison is not wired or fails, or the
+        copy is older than `listed_as_parked_copy_max_age_s` (offline, the copy
+        may no longer know the car left).
+        """
+        if not self.config.listed_as_parked_check or self.config.direction != "entry":
+            return None
+        plate = plate_read(identity, self.config.confidence_threshold)
+        if not plate or not identity.descriptor or self.banned_matcher is None:
+            return None
+        if not self._stays_copy_fresh():
+            return None
+        candidates = self._entry_looks(plate)
+        if not candidates:
+            return None
+        found = self._same_as_an_entry(identity.descriptor, candidates)
+        return found if any(c["id"] == found for c in candidates) else None
+
+    def _report_listed_as_parked(self, lane: str, session_id: str, frames) -> None:
+        """The refusal, to the platform from the outbox (its listed-as-parked
+        route): the open visit the car matched and the
+        pictures taken now, each with its side (`null`: one camera names no
+        side), so the platform writes the Exceptions row and the managers'
+        alert. Kept on disk with the stays' opens and closes until taken."""
+        episode = self._listed_episode
+        if episode is not None and episode[0] == session_id:
+            # THE SAME REFUSAL, A RE-ARM: the episode's own event id. Still in
+            # the outbox, it says all there is to say; already taken, it goes
+            # again under the same id, which the platform answers as the one
+            # it has -- no new exception row, no new alert.
+            event_id = episode[1]
+            if self.events.is_pending(event_id):
+                return
+        else:
+            event_id = str(uuid.uuid4())
+            self._listed_episode = (session_id, event_id)
+        listing = self.events.queue_pictures_listed(event_id, frames, side=None)
+        self.events.record_as(event_id, LISTED_AS_PARKED_REFUSAL, lane,
+                              session_id=session_id, pictures=listing)
+
+    def _stays_copy_fresh(self) -> bool:
+        """Whether the copy of the open stays is young enough to refuse a car
+        on (`listed_as_parked_copy_max_age_s`), on the wall clock its refresh
+        is stamped with -- read on the lane's own clock (`now`)."""
+        refreshed = self.cache.stays_refreshed_at
+        age_limit = self.config.listed_as_parked_copy_max_age_s
+        if refreshed is None:
+            return False
+        # A stamp in the future is a clock that moved: not a fresh copy.
+        return 0 <= self._clock() - refreshed <= age_limit
+
+    def _entry_looks(self, plate: str) -> list[dict]:
+        """The open stays under this plate that carry their entry look, as the
+        comparison takes candidates."""
+        return [
+            {"id": stay["session_id"], "descriptor": stay["entry_descriptor"]}
+            for stay in self.cache.open_stays_for(plate)
+            if isinstance(stay.get("entry_descriptor"), str) and stay["entry_descriptor"]
+            and stay.get("session_id")
+        ]
+
+    def _same_as_an_entry(self, descriptor: str, candidates: list[dict]) -> str | None:
+        """The stay whose entry look the identity service says is this car's,
+        or None. A comparison that fails refuses nobody."""
+        try:
+            return self.banned_matcher.match(descriptor, candidates)
+        except Exception:  # noqa: BLE001 -- a failed comparison refuses nobody
+            log.exception("lane %s: the listed-as-parked comparison failed; this car is not "
+                          "refused on it", self.config.lane_id)
+            return None
 
     def _banned(self, identity) -> str | None:
         """The ban an arriving car matches, at an entry; None for every other car.
@@ -2931,6 +3532,16 @@ class LaneController:
             if exit_id is not None:
                 exit_id = self._close_follows.pop(exit_id, exit_id)
             let_out_by = self._take_let_out_by(exit_id)
+        with self._exit_lock:
+            case_shown = (
+                self._validated_on_reader.pop(exit_id, None) if exit_id is not None else None
+            )
+        # THE DEVICE'S SEAL WINS: the case's figure only when the screen's own
+        # seal said nothing -- the case handed the reader its fee, and that fee
+        # carries a validation.
+        reader_shown = self._reader_shown(exit_pricing) or (
+            {"reader_shown": case_shown} if case_shown else {}
+        )
         self.events.record(
             SESSION_CLOSE,
             lane,
@@ -2941,7 +3552,7 @@ class LaneController:
             # What the reader put up for this stay, SEALED as the close is
             # recorded (A2.2): the platform records a held validation only
             # when this is its discounted fee.
-            **self._reader_shown(exit_pricing),
+            **reader_shown,
             # THE SETTLED CASE this car left on (platform 0037): the close
             # names it, and the platform writes the case's own figures.
             **({"exit_id": exit_id} if exit_id else {}),
@@ -3123,6 +3734,12 @@ class LaneController:
             self.deliver()
             return None
 
+        if self._receipt_on_screen:
+            # The last car's receipt, shown in place of a text: the next car
+            # is here, and the screen is theirs.
+            self._receipt_on_screen = False
+            if self.exit_display is not None:
+                self.exit_display.show_exit(None)
         self.events.record(ARMED, lane, geometry_assumed=geometry)
         return self.handle_arrival()
 

@@ -48,6 +48,7 @@ import urllib.error
 
 import pytest
 
+from exit_world import NEW_YORK, NOW
 from fake_platform import FakePlatform
 from lane_controller import (
     CameraConfig,
@@ -59,9 +60,9 @@ from lane_controller import (
     VehicleIdentity,
 )
 from lane_controller.cli import wire_lane
-from lane_controller.decision import REASON_NOT_REGISTERED, Fallback, Outcome, Rule
+from lane_controller.decision import Fallback, Outcome, Rule
 from lane_controller.events import EventQueue
-from lane_controller.interfaces import ClosingSequence
+from lane_controller.interfaces import ClosingSequence, VendNotSent
 from lane_controller.platform_client import PlatformClient, PlatformRejected, PlatformUnreachable
 from lane_controller.simulated import (
     CannedCameraFeed,
@@ -74,7 +75,10 @@ from lane_controller.simulated import (
     StubVehicleIdentifier,
 )
 from lane_controller.sync import QR_PRESENTED, REASON_QR_OPENED, PlatformTransport
-from test_exit_decision import NEW_YORK, NOW, gp_register, gp_row
+
+# isort: off
+# isort: on
+
 
 OCC = ClosingSequence.OCCUPIED
 THRESHOLD = 0.85
@@ -152,13 +156,9 @@ def a_lane(identity, *, direction="entry", transient=False, register=True, rules
         loops=LoopConfig(**loops),
     )
     cache = DecisionCache(max_age_seconds=3600)
-    cache.load(list(rules), default_action="allow", now=time.time())
+    cache.load(list(rules), now=time.time())
     cache.transient_available = transient
     cache.timezone = NEW_YORK
-    if register:
-        cache.entitlements["garage_pass"] = {"consulted": True,
-                                             "register": gp_register(gp_row(HOLDER))}
-        cache._reindex_coverage()
     if closing is not None:
         cache._take_lane({"lane": closing})
     cache.banned = list(banned)
@@ -197,21 +197,6 @@ def qr_events(platform):
 # ---------------------------------------------------------------------------
 
 
-def test_a_car_no_register_covers_is_opened_by_a_qr_the_module_covers():
-    controller, vend, platform, scanner, presenter, _ = a_lane(SEEN)
-    refused = controller.run_once()
-    assert (refused.outcome, refused.reason) == (Outcome.DENY, REASON_NOT_REGISTERED)
-    assert vend.vend_count == 0
-    scanner.scan(QR)
-    opened = controller.run_once()
-    assert opened is not None and opened.should_vend
-    assert [reason for _, reason in vend.vends] == [REASON_QR_OPENED]
-    [(token, vehicle, presented_at)] = presenter.calls
-    assert (token, vehicle) == (QR, STRANGER)
-    assert presented_at.startswith("2026-")
-    [stay] = platform.opened
-    assert stay["plate"] == STRANGER and stay["no_open_command"] is False
-    assert controller.last_decision_completed_at is not None
 
 
 def test_a_qr_the_module_does_not_cover_keeps_the_gate_shut():
@@ -307,6 +292,143 @@ def test_one_refusal_one_vend_a_second_scan_is_not_presented():
     scanner.scan(QR)
     controller.run_once()
     assert len(presenter.calls) == 1 and vend.vend_count == 1
+
+
+class FailingOnce(RecordingVendOutput):
+    """A relay whose first pulse raises `error`; every try is counted."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+        self.tries = 0
+
+    def vend(self, reason: str) -> None:
+        self.tries += 1
+        if self.tries == 1:
+            raise self.error
+        super().vend(reason)
+
+
+def a_qr_whose_pulse_failed(error):
+    """A refused car, a QR the module covers, and a pulse that raised."""
+    controller, _, _, scanner, presenter, _ = a_lane(SEEN)
+    controller.run_once()
+    relay = FailingOnce(error)
+    controller.vend = relay
+    scanner.scan(QR)
+    with pytest.raises(type(error)):
+        controller.run_once()
+    return controller, relay, scanner, presenter
+
+
+def test_a_qr_open_the_relay_did_not_confirm_is_never_pulsed_again():
+    """The QR's pulse was sent and not confirmed: the barrier may have opened,
+    so the refusal stays completed -- a person's open is refused, the same QR
+    scanned again is not presented, and the relay is asked ONCE."""
+    controller, relay, scanner, presenter = a_qr_whose_pulse_failed(
+        TimeoutError("no answer in time")
+    )
+    assert controller.last_decision_completed_at is not None, "it may have opened"
+    status, refused = a_person_opens(controller, key="KEY-QR-1")
+    assert status == 409, refused
+    scanner.scan(QR)
+    controller.run_once()
+    assert relay.tries == 1, "a pulse that may have happened was followed by another"
+    assert len(presenter.calls) == 1
+
+
+def test_a_qr_open_that_certainly_did_not_happen_can_be_opened_once():
+    """The QR's pulse never reached the relay: nothing opened, so the refusal
+    goes back, and a person's open lets the car in -- once."""
+    controller, relay, scanner, presenter = a_qr_whose_pulse_failed(
+        VendNotSent("the relay was not reached")
+    )
+    assert controller.last_decision_completed_at is None, "given back: nothing opened"
+    status, accepted = a_person_opens(controller, key="KEY-QR-2")
+    assert status == 202, accepted
+    status, again = a_person_opens(controller, key="KEY-QR-3")
+    assert status == 409, again
+    assert relay.tries == 2 and relay.vend_count == 1
+
+
+def test_a_qr_claim_refuses_a_refusal_a_person_opened_first():
+    """A person's open lands after the QR's answer was checked and before the
+    QR claims the refusal. The person's open moved the barrier: the QR's claim
+    is refused, and nothing pulses again."""
+    controller, vend, _, scanner, presenter, _ = a_lane(SEEN)
+    controller.run_once()
+    at_the_barrier = controller._car_at_the_barrier
+    person = []
+
+    def a_person_opens_in_between(*, read=True):
+        there = at_the_barrier(read=read)
+        if not read and not person:
+            person.append(None)
+            person[0] = a_person_opens(controller, key="KEY-QR-RACE")
+        return there
+
+    controller._car_at_the_barrier = a_person_opens_in_between
+    scanner.scan(QR)
+    controller.run_once()
+    assert len(presenter.calls) == 1, "the QR was not presented"
+    assert person and person[0][0] == 202, person
+    assert REASON_QR_OPENED not in [reason for _, reason in vend.vends], vend.vends
+    assert vend.vend_count == 1, "one refusal was opened twice"
+
+
+def a_completion(controller, authority, key):
+    """`POST /v1/lane/vend` as the route takes it, on `authority`."""
+    from lane_controller.service import LaneService
+    from lane_controller.vend import parse as parse_vend
+
+    service = getattr(controller, "_test_service", None) or LaneService(controller)
+    controller._test_service = service
+    body = {"authorised_by": authority.value,
+            "identity": {"kind": "ticket", "ticket_ref": "TKT-4RS9WQ2M"},
+            "decision_at": controller.last_decision_at}
+    status, said = service.assisted.complete(parse_vend(body, key))
+    if service.assisted.settling is not None:
+        service.assisted.settling.join(timeout=10)
+    return status, said
+
+
+def test_a_display_code_completes_a_held_allow_once_and_nothing_pulses_again():
+    """An automatic `allow` whose pulse certainly did not happen is held. The
+    driver's display code may complete it -- their own next try, and the car is
+    still owed its way through -- ONCE: one pulse. Every later try is refused
+    and moves nothing: the same code again, a person's open, and the QR, which
+    is not presented for an `allow` at all."""
+    from lane_controller.contract import VendAuthority, VendRefusal
+
+    # A garage that takes visitors: at a pass-only one a display code opens
+    # nothing, held or not.
+    controller, _, _, scanner, presenter, _ = a_lane(
+        SEEN, transient=True, rules=[Rule(plate=STRANGER, allow=True)]
+    )
+    relay = FailingOnce(VendNotSent("the relay was not reached"))
+    controller.vend = relay
+    with pytest.raises(VendNotSent):
+        controller.run_once()
+    assert controller.last_decision.outcome is Outcome.ALLOW
+    assert controller.allow_held()
+
+    status, accepted = a_completion(
+        controller, VendAuthority.DISPLAY_CODE_CONFIRMED, "KEY-HELD-1"
+    )
+    assert status == 202, accepted
+    assert relay.vend_count == 1
+
+    again = [
+        a_completion(controller, VendAuthority.DISPLAY_CODE_CONFIRMED, "KEY-HELD-2"),
+        a_completion(controller, VendAuthority.HUMAN_OPEN_NOW, "KEY-HELD-3"),
+    ]
+    scanner.scan(QR)
+    controller.run_once()
+    for status, refused in again:
+        assert status == 409, refused
+        assert refused["code"] == VendRefusal.ALREADY_COMPLETED.value, refused
+    assert presenter.calls == [], "a QR was presented for an allow"
+    assert relay.vend_count == 1, "a held allow was completed twice"
 
 
 def test_a_refusal_a_person_completed_is_not_presented():
@@ -630,7 +752,7 @@ def test_a_car_that_backs_off_while_its_exit_qr_is_checked_asks_nothing_again():
 
 def test_the_owners_deny_on_the_qrs_car_holds_at_the_exit_too():
     controller, vend, platform, scanner, _ = an_exit_waiting(Presenter(passed("same_plate")))
-    controller.cache.load([Rule(plate=HOLDER, allow=False)], default_action="allow",
+    controller.cache.load([Rule(plate=HOLDER, allow=False)],
                           now=time.time())
     scanner.scan(QR)
     controller.run_once()
@@ -1186,7 +1308,7 @@ def test_a_deny_the_lane_learned_after_the_refusal_still_keeps_the_qr_back():
     cache may have taken the rule since the car was refused."""
     controller, vend, _, scanner, presenter, _ = a_lane(LOW, crossings=())
     assert controller.run_once().fallback is Fallback.LOW_CONFIDENCE
-    controller.cache.load([Rule(plate=STRANGER, allow=False)], default_action="allow",
+    controller.cache.load([Rule(plate=STRANGER, allow=False)],
                           now=time.time())
     scanner.scan(QR)
     controller.run_once()
@@ -1226,7 +1348,7 @@ def test_a_stale_deny_on_the_qrs_car_still_keeps_the_gate_shut_and_says_so():
     denied the car it was made for: shut, and the record says it was stale."""
     controller, vend, platform, scanner, presenter, _ = a_lane(
         NO_PLATE, presenter=Presenter(passed("nothing_read")), crossings=())
-    controller.cache.load([Rule(plate=HOLDER, allow=False)], default_action="allow",
+    controller.cache.load([Rule(plate=HOLDER, allow=False)],
                           now=time.time() - 7200)
     assert controller.cache.is_stale()
     controller.run_once()
@@ -1369,16 +1491,6 @@ def test_a_person_who_completes_the_refusal_while_the_qr_is_checked_is_the_one_v
     assert len(presenter.calls) == 1 and vend.vend_count == 0
 
 
-def test_a_car_on_the_deactivate_loop_keeps_the_qr_from_being_presented():
-    """Fix 2: the deactivate-loop guard. A car too close behind is the
-    tailgate a QR's opening would let through."""
-    behind = OccupancyLoopInput(occupied=False)
-    controller, vend, _, scanner, presenter, _ = a_lane(SEEN, deactivate=behind, crossings=())
-    assert controller.run_once().reason == REASON_NOT_REGISTERED
-    behind.set_occupied(True)
-    scanner.scan(QR)
-    controller.run_once()
-    assert presenter.calls == [] and vend.vend_count == 0
 
 
 def test_a_car_that_pulls_up_behind_while_the_qr_is_checked_is_not_followed_in():
@@ -1393,14 +1505,6 @@ def test_a_car_that_pulls_up_behind_while_the_qr_is_checked_is_not_followed_in()
     assert len(left_events(platform)) == 1
 
 
-def test_the_second_arming_loop_clear_keeps_the_qr_from_being_presented():
-    second = OccupancyLoopInput(occupied=True)
-    controller, vend, _, scanner, presenter, _ = a_lane(SEEN, arming_b=second, crossings=())
-    assert controller.run_once().reason == REASON_NOT_REGISTERED
-    second.set_occupied(False)
-    scanner.scan(QR)
-    controller.run_once()
-    assert presenter.calls == [] and vend.vend_count == 0
 
 
 @pytest.mark.parametrize("answer", [

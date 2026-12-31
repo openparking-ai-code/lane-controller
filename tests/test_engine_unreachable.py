@@ -145,9 +145,11 @@ def engine():
 
 @pytest.fixture
 def permit_list():
-    """A permit-list garage: on the list opens, anything else does not."""
+    """A garage with one plate on its list. The entry these tests read is the
+    one a garage that has not said what it takes decides (`garage_admits` is
+    None): every failure to read is classified, never opened on."""
     cache = DecisionCache()
-    cache.load([Rule(plate="PERMIT001", allow=True)], default_action="deny")
+    cache.load([Rule(plate="PERMIT001", allow=True)])
     return cache
 
 
@@ -362,7 +364,7 @@ def _lane_with(identifier):
         confidence_threshold=THRESHOLD,
     )
     cache = DecisionCache()
-    cache.load([Rule(plate="PERMIT001", allow=True)], default_action="deny")
+    cache.load([Rule(plate="PERMIT001", allow=True)])
     return LaneController(
         config,
         loop=SimulatedLoopInput(arrivals=1),

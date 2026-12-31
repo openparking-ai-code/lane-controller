@@ -228,6 +228,9 @@ class SimulatedExitDisplay:
 
     def show_exit(self, view: dict | None) -> None:
         self.shown.append(view)
+        if view is None:
+            # The interface's rule: clearing the screen resets pending input.
+            self._entry_time = self._receipt_phone = None
 
     def entry_time(self) -> str | None:
         self.asked_entry += 1
@@ -240,6 +243,9 @@ class SimulatedExitDisplay:
 
     def give_entry_time(self, entry_at: str) -> None:
         self._entry_time = entry_at
+
+    def give_receipt_phone(self, phone: str) -> None:
+        self._receipt_phone = phone
 
 
 class SimulatedQrScanner:

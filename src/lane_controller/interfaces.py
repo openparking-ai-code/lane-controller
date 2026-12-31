@@ -76,6 +76,19 @@ class CameraFeed(Protocol):
         ...
 
 
+class VendNotSent(Exception):
+    """A `VendOutput` raises this when the relay CERTAINLY did not move:
+    nothing reached the device, or the device refused before acting (a 4xx,
+    or its own refusal of the action). A server error (5xx) is not that: the
+    device may have acted before it failed.
+
+    The lane then gives the decision back, so a person's open can be tried
+    again once the fault is fixed. Anything else a vend raises is
+    UNCONFIRMED: the barrier may have opened, and the decision stays used --
+    one decision is never two vends.
+    """
+
+
 class VendOutput(Protocol):
     """The vend relay: a momentary dry contact that asks the barrier to open.
 
@@ -89,7 +102,8 @@ class VendOutput(Protocol):
     """
 
     def vend(self, reason: str) -> None:
-        """Pulse the relay to open the barrier."""
+        """Pulse the relay to open the barrier. Raises `VendNotSent` when the
+        relay certainly did not move; anything else raised is unconfirmed."""
         ...
 
 
@@ -413,7 +427,7 @@ class VehicleIdentifier(Protocol):
 class QrScanner(Protocol):
     """The lane's QR scanner: what a driver holds up to it, as text.
 
-    A registration QR the pass module issued (garage-pass `issue-enrolment`).
+    A registration QR a pass module issued.
     This package does not read what the text means -- it is a credential the
     platform presents to the module for this lane -- and KEEPS IT NOWHERE: not
     in an event, not in a log line, not on disk. A driver, real or simulated,
@@ -448,10 +462,11 @@ class ExitDisplay(Protocol):
 
     It is shown what the case needs (`show_exit`) and asked for the two things
     only the driver can give: the date and time they came in, when no stay was
-    found (the driver's word), and a phone for a text receipt once paid. Both
+    found (the driver's word), and a phone: claimed for a validation while the
+    case waits for payment, and the text receipt's once paid. Both
     are POLLED, never waited on: each returns what the driver entered since it
-    was last asked, once, or None. Until a talking gate agent exists, this is
-    the exit display's keypad. A lane with no display cannot take the driver's
+    was last asked, once, or None. Here this is the exit display's
+    keypad. A lane with no display cannot take the driver's
     word, and such a case waits for a person.
     """
 
@@ -459,7 +474,14 @@ class ExitDisplay(Protocol):
         """What to show: `{"needs", "fee", "refused"?}` from the case, or None
         to clear the screen once the car has gone. `fee` is the platform's
         fee object as it answered it (`fee_minor`, `currency`, `breakdown`,
-        ...), or None."""
+        ...), or None.
+
+        `show_exit(None)` ALSO RESETS PENDING INPUT: an entry time or a receipt
+        phone typed and not yet read is thrown away, because the case it was
+        typed for has ended. The lane drains both inputs itself at the same
+        moments -- a case let out, taken by a person or dropped, and every new
+        car's arrival -- so a driver that buffers is still safe; a driver must
+        not hand what was typed for one car to the next."""
         ...
 
     def entry_time(self) -> str | None:
@@ -471,6 +493,9 @@ class ExitDisplay(Protocol):
         ...
 
     def receipt_phone(self) -> str | None:
-        """A phone the driver gave for a text receipt, or None. Passed on in
-        one request and kept nowhere on the lane."""
+        """A phone the driver gave, or None. Typed while the case waits for
+        payment, it is claimed for a validation on the car's stay first, in
+        one direct request (`exit_case.claim_typed_phone`); the same number is
+        the text receipt's once paid. Held in memory on the car's case only,
+        never written to an event, the outbox, a log line or disk."""
         ...

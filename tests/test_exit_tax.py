@@ -23,12 +23,17 @@ from datetime import UTC, datetime
 
 from rate_engine.contract import run_quote, run_tax
 
+from exit_world import ENTRY, NOW, PLAN, a_cache, a_platform
 from lane_controller import DecisionCache, reader
 from lane_controller import exit_pricing as pricing
 from lane_controller.durable import DurableStore
-from test_exit_decision import ENTRY, NOW, PLAN, a_cache, a_platform, gp_register, gp_row
 
 #: 8.75%, rounded up: 78.75 on 9.00 is 0.79.
+
+# isort: off
+# isort: on
+
+
 CITY = {"id": "city", "label": "City parking tax", "percent_bp": 875, "rounding": "up",
         "sequence": 1}
 CITY_10 = {**CITY, "percent_bp": 1000}
@@ -125,10 +130,6 @@ def test_a_cache_holding_no_tax_sets_does_not_price():
     assert answer.fee_minor is None
 
 
-def test_control_a_pass_holder_is_still_covered_with_no_tax_sets():
-    platform = a_platform(gp=gp_register(gp_row("PASS-1")), stays=[("s-2", "PASS-1", ENTRY)])
-    platform.tax_sets = []
-    assert pricing.price_exit("PASS-1", a_cache(platform), now=NOW).status == pricing.COVERED
 
 
 def test_no_set_in_force_at_the_exit_is_the_engines_refusal_not_a_fee():

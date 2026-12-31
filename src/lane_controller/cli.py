@@ -12,9 +12,10 @@ is the only credential that authorises `POST /v1/lane/vend`, and without it
 anything that can reach the port opens the barrier.
 
 The lane it serves is built from the configuration file. The HARDWARE seams
--- the loops, the camera, the vend relay -- are the SIMULATED ones, because
-this package ships no drivers; a real installation constructs its own
-`LaneController` with its own hardware. The two SOFTWARE seams are real when
+-- the loops, the camera, the vend relay -- are SIMULATED unless the file names
+the devices: `[camera] snapshot_url` reads the lane's cameras over HTTP
+(`snapshot.py`), and `[gate_box]` reads its loop inputs and pulses its vend
+relay through a network I/O relay module (`axis_io.py`). The two SOFTWARE seams are real when
 the configuration names them: the platform (`[lane] server_url`, with the
 device token in the file `--platform-token-file` names) and the
 identification service (`[lane] vehicle_id_url`). A configured platform gets
@@ -35,9 +36,21 @@ import sys
 import threading
 from pathlib import Path
 
+from .axis_io import (
+    ARMING_A,
+    ARMING_B,
+    BARRIER_CLOSING_LOOP,
+    DEACTIVATE,
+    KEY_SWITCH,
+    AxisGateBox,
+    GateBoxClosingLoops,
+    GateBoxLoop,
+    GateBoxVend,
+)
 from .config import LaneConfig
 from .controller import LaneController
 from .decision import DecisionCache
+from .device_http import DeviceConfigRefused, read_credentials_file
 from .durable import CacheDirectoryUnsafe, DurableStore, OutboxStore, outbox_path
 from .events import EventQueue
 from .platform_client import PlatformClient
@@ -52,6 +65,7 @@ from .simulated import (
     SimulatedQrScanner,
     StubVehicleIdentifier,
 )
+from .snapshot import SnapshotCamera, SnapshotCameraFeed
 from .sync import PlatformTransport
 from .vehicle_id_client import VehicleIdClient, VehicleIdSearch
 
@@ -98,8 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 #: The permission bits a file holding a credential this lane reads may not
-#: have: group and other, so `0600` or `0400`. gate-agent's rule for every
-#: credential file it reads (`read_secret_file`), copied: a credential every
+#: have: group and other, so `0600` or `0400`. The rule for every credential
+#: file a lane program reads: a credential every
 #: account on the box can read is a credential every account on the box holds.
 SECRET_FORBIDDEN_MODE = 0o077
 
@@ -165,14 +179,84 @@ def _simulated_lane(config: LaneConfig) -> LaneController:
 class WiredLane:
     """What `serve` built, and which of its seams are real."""
 
-    def __init__(self, controller: LaneController, client: PlatformClient | None, seams: dict):
+    def __init__(
+        self,
+        controller: LaneController,
+        client: PlatformClient | None,
+        seams: dict,
+        gate_box: AxisGateBox | None = None,
+    ):
         self.controller = controller
         self.client = client
         #: seam name -> "REAL <what>" or "SIMULATED <why>", printed at start.
         self.seams = seams
+        #: The gate box, when one is configured: its reader thread is started
+        #: by `serve` and stopped on the way out.
+        self.gate_box = gate_box
 
 
-def wire_lane(config: LaneConfig, *, platform: PlatformClient | None) -> WiredLane:
+def camera_feed_for(config: LaneConfig) -> SnapshotCameraFeed | None:
+    """The lane's real cameras, or None when `[camera] snapshot_url` is unset.
+
+    Each camera's credential is read here, from its file, by the one reader
+    that refuses a file others can read. A refusal is a `DeviceConfigRefused`,
+    which `serve` prints and exits on before the port opens.
+    """
+    if config.camera.snapshot_url is None:
+        return None
+    cameras = []
+    for camera in (config.camera, *config.more_cameras):
+        user, password = read_credentials_file(
+            camera.credentials_file, f"[camera {camera.camera_id!r}] credentials_file"
+        )
+        cameras.append(
+            SnapshotCamera(
+                camera.camera_id,
+                camera.snapshot_url,
+                user,
+                password,
+                timeout_s=camera.snapshot_timeout_s,
+                max_bytes=camera.max_snapshot_bytes,
+            )
+        )
+    return SnapshotCameraFeed(cameras, lane_id=config.lane_id)
+
+
+def gate_box_for(config: LaneConfig) -> AxisGateBox | None:
+    """The lane's gate box, or None when no `[gate_box]` is configured. Its
+    credential is read from its file here, under the same refusal."""
+    box = config.gate_box
+    if box is None:
+        return None
+    user, password = read_credentials_file(box.credentials_file, "[gate_box] credentials_file")
+    return AxisGateBox(
+        url=box.url,
+        username=user,
+        password=password,
+        inputs=box.input_map(),
+        relay_port=box.relay_port,
+        pulse_ms=config.gate.vend_pulse_ms,
+        closing_loops=config.loops.closing_loops,
+        poll_interval_s=box.poll_interval_s,
+        read_timeout_s=box.read_timeout_s,
+        answer_margin_s=box.answer_margin_s,
+        lane_id=config.lane_id,
+    )
+
+
+#: What the key switch's two positions mean, said on the start lines.
+KEY_POSITIONS = {
+    True: "Open Parking runs this gate",
+    False: "the current system runs this gate (its wiring keeps our relay off the barrier)",
+    None: "not read",
+}
+
+
+def wire_lane(
+    config: LaneConfig,
+    *,
+    platform: PlatformClient | None,
+) -> WiredLane:
     """The lane `serve` runs: real software seams where configured, simulated
     hardware seams always, and a table saying which is which.
 
@@ -205,7 +289,12 @@ def wire_lane(config: LaneConfig, *, platform: PlatformClient | None) -> WiredLa
             if config.direction == "exit"
             else None
         )
-        events = EventQueue(PlatformTransport(platform, session_lookup=lookup), store=outbox)
+        events = EventQueue(
+            PlatformTransport(
+                platform, session_lookup=lookup, left_unpaid_events=config.left_unpaid_events
+            ),
+            store=outbox,
+        )
         seams["platform"] = (
             f"REAL {platform.base_url} (outbox drains to it; refresh on two cadences)"
         )
@@ -242,7 +331,7 @@ def wire_lane(config: LaneConfig, *, platform: PlatformClient | None) -> WiredLa
             store=DurableStore(config.cache_path),
             pass_registers_offline_s=config.pass_registers_offline_days * 86_400.0,
         )
-        held = "restored" if cache.default_action is not None or cache.stays_cursor else "empty"
+        held = "restored" if cache.restored else "empty"
         seams["cache"] = (
             f"DURABLE {config.cache_path} ({held}; bound {config.rules_max_age_seconds:g}s, "
             "the same age at which the lane stops trusting it)"
@@ -260,11 +349,57 @@ def wire_lane(config: LaneConfig, *, platform: PlatformClient | None) -> WiredLa
             if outbox is not None
             else "MEMORY ONLY (no [lane] cache_path): a restart loses what is queued"
         )
-    seams["loops"] = "SIMULATED (this package ships no loop driver)"
-    seams["camera"] = "SIMULATED (this package ships no camera driver)"
-    seams["barrier"] = (
-        "SIMULATED (this package ships no relay driver: nothing here vends a barrier)"
-    )
+    feed = camera_feed_for(config)
+    if feed is not None:
+        camera = feed
+        seams["camera"] = (
+            f"REAL HTTP snapshot, {len(feed.cameras)} camera(s): "
+            f"{', '.join(c.camera_id for c in feed.cameras)} (password from its file, in a "
+            "header; a camera that fails gives no picture and is said on the health route)"
+        )
+    else:
+        camera = CannedCameraFeed(camera_id=config.camera.camera_id)
+        seams["camera"] = "SIMULATED (no [camera] snapshot_url)"
+    box = gate_box_for(config)
+    if box is not None:
+        ports = box.inputs
+        loop = GateBoxLoop(box, ports[ARMING_A], ARMING_A)
+        arming_loop_b = GateBoxLoop(box, ports[ARMING_B], ARMING_B) if ARMING_B in ports else None
+        deactivate_loop = (
+            GateBoxLoop(box, ports[DEACTIVATE], DEACTIVATE) if DEACTIVATE in ports else None
+        )
+        closing_loops = GateBoxClosingLoops(box) if config.loops.confirms_entry else None
+        vend = GateBoxVend(box)
+        # ONE READ NOW, so the start lines say what the box answered.
+        answering = box.poll_once()
+        mapping = ", ".join(
+            f"{name} {port}" for name, port in sorted(ports.items(), key=lambda i: i[1])
+        )
+        seams["loops"] = (
+            f"REAL gate box {box.url}, inputs {mapping}: "
+            + (
+                "answering"
+                if answering
+                else f"NOT ANSWERING ({box.fault()}): its inputs read clear until it answers; "
+                "nothing arms and nothing opens"
+            )
+        )
+        seams["barrier"] = (
+            f"REAL relay on gate box port {box.relay_port}: one {box.pulse_ms} ms pulse per open, "
+            "never a hold, and nothing here closes a barrier"
+        )
+        if KEY_SWITCH in ports:
+            seams["key"] = f"key switch: {KEY_POSITIONS[box.watch_state(KEY_SWITCH)]}"
+        if BARRIER_CLOSING_LOOP in ports and config.loops.closing_loops != 1:
+            seams["barrier_loop"] = "the barrier's own closing loop: read and logged only"
+    else:
+        loop = SimulatedLoopInput(arrivals=0)
+        arming_loop_b = OccupancyLoopInput() if config.loops.arming_loops == 2 else None
+        deactivate_loop = OccupancyLoopInput() if config.loops.has_deactivate_loop else None
+        closing_loops = ScriptedClosingLoops() if config.loops.confirms_entry else None
+        vend = RecordingVendOutput()
+        seams["loops"] = "SIMULATED (no [gate_box])"
+        seams["barrier"] = "SIMULATED (no [gate_box]: nothing here vends a barrier)"
     if config.direction == "exit":
         seams["exit_case"] = (
             "the platform: a car not covered or free here waits for its case to be settled"
@@ -289,13 +424,13 @@ def wire_lane(config: LaneConfig, *, platform: PlatformClient | None) -> WiredLa
         seams["qr"] = "NONE (standalone: a QR can only be checked through the platform)"
     controller = LaneController(
         config,
-        loop=SimulatedLoopInput(arrivals=0),
-        camera=CannedCameraFeed(camera_id=config.camera.camera_id),
-        vend=RecordingVendOutput(),
+        loop=loop,
+        camera=camera,
+        vend=vend,
         identifier=identifier,
-        arming_loop_b=OccupancyLoopInput() if config.loops.arming_loops == 2 else None,
-        closing_loops=ScriptedClosingLoops() if config.loops.confirms_entry else None,
-        deactivate_loop=OccupancyLoopInput() if config.loops.has_deactivate_loop else None,
+        arming_loop_b=arming_loop_b,
+        closing_loops=closing_loops,
+        deactivate_loop=deactivate_loop,
         cache=cache,
         events=events,
         banned_matcher=banned_matcher,
@@ -303,7 +438,7 @@ def wire_lane(config: LaneConfig, *, platform: PlatformClient | None) -> WiredLa
         qr_scanner=qr_scanner,
         qr_presenter=qr_presenter,
     )
-    return WiredLane(controller, platform, seams)
+    return WiredLane(controller, platform, seams, gate_box=box)
 
 
 def platform_client_for(config: LaneConfig, token_file: Path | None) -> PlatformClient | None:
@@ -367,7 +502,7 @@ def cmd_serve(args) -> int:
     platform = platform_client_for(config, args.platform_token_file)
     try:
         wired = wire_lane(config, platform=platform)
-    except CacheDirectoryUnsafe as exc:
+    except (CacheDirectoryUnsafe, DeviceConfigRefused) as exc:
         print(f"\n{exc}\n", file=sys.stderr)
         return 2
     service = LaneService(wired.controller)
@@ -407,6 +542,8 @@ def cmd_serve(args) -> int:
         print("  the vend route requires the ACT bearer token, which is a different one")
     # The production loop, beside the contract: the lane thread serves cars,
     # the refresh thread keeps the cache fresh, and this thread serves HTTP.
+    if wired.gate_box is not None:
+        wired.gate_box.start()
     runner.start()
     try:
         with _terminate_is_an_interrupt():
@@ -415,6 +552,8 @@ def cmd_serve(args) -> int:
         print()
     finally:
         runner.stop()
+        if wired.gate_box is not None:
+            wired.gate_box.stop()
         _last_send(runner)
         server.server_close()
     return 0

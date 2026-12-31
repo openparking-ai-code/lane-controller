@@ -80,8 +80,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
     `urllib.request.urlopen` follows redirects, and CPython's handler rebuilds
     the new request from the old one's headers minus only the content headers
     -- so this lane's DEVICE TOKEN, in `Authorization`, went to whatever host
-    a `Location` named. The same handler gate-agent builds every opener with
-    (`gate_agent/redirects.py`): subclassing it means `build_opener` uses this
+    a `Location` named. Subclassing the redirect handler means `build_opener` uses this
     one in place of the default, and there is no second to fall back to.
     """
 
@@ -158,6 +157,12 @@ class PlatformClient:
         if since is not None:
             path = f"{path}?since={urllib.parse.quote(str(since), safe='')}"
         return self._request("GET", path)
+
+    def post_listed_as_parked(self, body: dict) -> dict:
+        """A car refused at an entry because it is still listed as parked
+        (docs/CONTRACT.md "Listed as parked"): the open visit
+        it matched and its pictures. Idempotent on `event_id`."""
+        return self._request("POST", "/api/v1/lane/listed-as-parked", body)
 
     def post_events(self, events: list[dict]) -> dict:
         return self._request("POST", "/api/v1/lane/events", {"events": events})
@@ -268,6 +273,12 @@ class PlatformClient:
             },
         )
 
+    def post_left_unpaid(self, body: dict) -> dict:
+        """A car that left with nothing paid (docs/CONTRACT.md "Left
+        unpaid"). Idempotent on `event_id`. Its pictures go on the picture
+        route under the same `event_id`; this names them, with their side."""
+        return self._request("POST", "/api/v1/lane/left-unpaid", body)
+
     def find_open_session(self, *, plate: str) -> dict | None:
         """The session currently open for this plate, if the platform is reachable.
 
@@ -376,11 +387,17 @@ class PlatformClient:
         exit_at: str,
         session_id: str | None = None,
         id_fields: dict | None = None,
+        look: dict | None = None,
     ) -> dict:
-        """The case for this car, opened or, for the same `event_id`, found."""
+        """The case for this car, opened or, for the same `event_id`, found.
+        `look` is the look check's say on this car (`ExitCase.look_fields`):
+        `look_refused` and `look_unchecked`, sent on every ask while they
+        hold."""
         body = {"event_id": event_id, "exit_at": exit_at, **(id_fields or {})}
         if session_id:
             body["session_id"] = session_id
+        if look:
+            body.update(look)
         return self._exit(self._request("POST", "/api/v1/lane/exits", body))
 
     def get_exit(self, exit_id: str) -> dict:
@@ -408,6 +425,19 @@ class PlatformClient:
         return self._exit(
             self._request("POST", f"{self._exit_path(exit_id)}/pay/cancel", {})
         )
+
+    def exit_validation(self, exit_id: str, phone: str) -> dict:
+        """A phone the driver typed while the case waits for payment, claimed
+        for a validation on the case's stay (platform 0019, 0037): `{outcome,
+        on_this_case?}`, the outcome `held`, `not_found`, `not_linked` or
+        `longer_than_a_day`. No figures: the fee is always the case's. A direct
+        call, never queued. The number goes in this request body and nowhere
+        else; nothing here keeps or logs it."""
+        answer = self._request("POST", f"{self._exit_path(exit_id)}/validation", {"phone": phone})
+        validation = answer.get("validation") if isinstance(answer, dict) else None
+        if not isinstance(validation, dict) or not isinstance(validation.get("outcome"), str):
+            raise PlatformRejected(None, "the platform answered no validation outcome")
+        return validation
 
     def exit_receipt(self, exit_id: str, phone: str) -> None:
         """A text receipt for a paid case. The number goes in this request

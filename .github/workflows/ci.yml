@@ -39,6 +39,11 @@ jobs:
         # on the engine's main.
         run: bash .github/scripts/check-rate-engine-pin.sh
 
+      - name: The lane runs the platform's rate engine
+        # The driver reads the lane's number; the card is charged the
+        # platform's. The same engine commit on both sides.
+        run: bash .github/scripts/check-rate-engine-pin-matches-platform.sh
+
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - name: No real personal data in the repository
@@ -135,13 +140,10 @@ jobs:
           # half the cache persisted -- and requires the durable-cache suite to
           # fail each time.
           - durable
-          # Exit-decision fail-control
-          # Breaks the exit's local decision -- the day read on UTC's clock, a
-          # revoked pass covering, an uncached car priced from a guessed entry,
-          # the platform asked on the barrier's path, the plate named in the
-          # record, the identity folding removed -- and requires the
-          # exit-decision suite to fail each time.
-          - exit_decision
+          # Exit-pricing fail-control
+          # Breaks the folding a plate and a registrar's identity meet under,
+          # and requires the exit-pricing suite to fail each time.
+          - exit_pricing
           # Exit-tax fail-control
           # Breaks tax at the barrier (platform 0023) -- the quote drawn untaxed,
           # the set chosen by the box's clock instead of the exit, a cache with
@@ -232,6 +234,19 @@ jobs:
           # with no loops so its car is missing from the count inside -- and
           # requires tests/test_closing_loop.py to fail each time.
           - closing_loop
+          # Listed-as-parked fail-control
+          # An entry refusing a car still listed as parked only on plate AND
+          # look, never past the copy's age, never on a failed comparison or a
+          # plate below the confidence, and never openable by a QR -- and
+          # requires tests/test_listed_as_parked.py to fail each time.
+          - listed_as_parked
+          # Left-unpaid fail-control
+          # A car that left with nothing paid: an exit crossed with nothing
+          # pending and a car that left its waiting case each recorded, the
+          # plate only when read, never on the read window, the pictures named
+          # with their side, and nothing recorded for a crossing no car made --
+          # and requires tests/test_left_unpaid.py to fail each time.
+          - left_unpaid
           # U7f fail-control
           # Pictures kept with an entry, the tailgater read at the closing
           # loop, the late admitted car not taken for one, and the banned car
@@ -327,6 +342,17 @@ jobs:
           # one of them in the reassuring direction, and requires the contract
           # suite to go red.
           - measured_codes
+          # Devices fail-control
+          # Breaks the gate box and camera drivers -- the pulse held on, a
+          # password allowed in an address or quoted in a refusal, a box that
+          # stopped answering still reading a car, inputs that do not match the
+          # loops accepted, any credential file read, a redirect followed, a
+          # failed pulse recorded as a vend, the barrier's credential sent under
+          # Basic, a refused login never retried, a camera failure raised into
+          # the lane or read without a deadline, anything taken for a picture, a
+          # fault kept off the health route or reported `ok` -- and requires the
+          # device suites to fail each time.
+          - devices
           # Exit-settled fail-control
           # Breaks the exit that opens only when settled -- a priced car let
           # out unpaid, an unreachable platform or no platform taken as
@@ -353,6 +379,15 @@ jobs:
           # answer for another event taken -- and requires the exit-case
           # suite to fail each time.
           - exit_settled
+          # Exit-validation fail-control
+          # Breaks a validation at the exit case -- a typed phone never
+          # claimed, or claimed on a fee that already carries one, a refused
+          # claim stopping the case, the case asked again for a validation it
+          # carries or while its card is taken, a 503 never let go or never
+          # waited, the old payment left on the reader, the number lost, logged
+          # or printed, the receipt not sent to it, the wrong route -- and
+          # requires the exit-validation suite to fail each time.
+          - exit_validation
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }

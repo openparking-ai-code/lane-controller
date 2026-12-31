@@ -34,6 +34,12 @@ rules_max_age_seconds = 86400
 # for ever: this many days after the platform last confirmed them they go too,
 # and a car whose pass cannot be confirmed goes to a person. A platform that
 # refuses this lane outright (401, 403, 404) wipes them at once.
+#
+# The same two numbers bound ONE MODULE's register while the platform answers
+# but cannot read that module (`unavailable`): kept, unconfirmed, for
+# rules_max_age_seconds -- at a pass-only garage, for the longer of that and
+# this -- and then dropped from memory and disk. A module the platform says is
+# not linked, or no longer carries at all, holds no register at once.
 pass_registers_offline_days = 7
 
 # How long a refused car's arming pictures wait for a crossing that may be
@@ -159,8 +165,7 @@ identity_health_timeout_s = 1.0
 #
 # A PER-SITE SETTING AND AN ASSUMPTION -- nothing in this package measures how
 # long an intercom conversation takes, and 120 is not a measurement of one. It
-# is the same number the gate agent uses for the case it speaks, and it is a
-# setting on both sides rather than a constant on either, so a site whose
+# is a setting rather than a constant, so a site whose
 # intercom queue is long raises it in one place.
 completion_max_age_s = 120.0
 
@@ -180,6 +185,21 @@ completion_max_age_s = 120.0
 # fault rather than a slow answer: a LATE crossing is already handled, and the
 # window rule that exists for it decides that case.
 settle_grace_s = 5.0
+
+# Whether an ENTRY refuses a car still LISTED AS PARKED: an open stay in this
+# lane's copy whose plate and whose look are this car's.
+# Off by default. Past the copy's age (offline, the copy may not know the car
+# left) nothing is refused on this ground.
+listed_as_parked_check = false
+listed_as_parked_copy_max_age_s = 900.0
+# Whether this lane records a car that LEFT WITH NOTHING PAID (`left_unpaid`,
+# docs/CONTRACT.md "Left unpaid"): an exit crossed with nothing pending, and a
+# car that left while its exit case still waited. Off until the platform takes
+# the route; off, the lane logs the first and leaves the second to a person, as
+# before.
+left_unpaid_events = false
+
+
 
 # How long an arming loop may read occupied, across this lane's own
 # observations, before `arming_loop_stuck_occupied` reads `active` -- which
@@ -218,16 +238,75 @@ arming_loop_max_occupied_s = 600.0
 
 [camera]
 id               = "cam-1"
-# RTSP and PoE are required for any camera on this platform.
-rtsp_url         = "rtsp://user:password@192.0.2.10:554/h264Preview_01_main"
+# RTSP and PoE are required for any camera on this platform. NO PASSWORD IN
+# ANY ADDRESS in this file: an address with a user or password in it, or a
+# query argument named like one, is refused at startup.
+rtsp_url         = "rtsp://192.0.2.10:554/axis-media/media.amp"
 frames_per_read  = 3
+# THE CAMERA DRIVER. Unset, the camera is simulated and `serve` says so. Set,
+# the lane takes each frame with an HTTP GET of this address (an Axis camera:
+# /axis-cgi/jpg/image.cgi), the password from credentials_file -- one line,
+# user:password, `chmod 600`, a camera-only user -- sent in a header by Digest
+# or Basic, the camera's choice. A camera that fails gives no picture: the car
+# goes to a person when nothing else identifies it, and `camera_feed_lost`
+# reads `active` on the health route.
+# snapshot_url       = "http://192.0.2.10/axis-cgi/jpg/image.cgi?resolution=1920x1080"
+# credentials_file   = "/etc/lane/camera-1.auth"
+# How long one snapshot may take, start to end, before that camera gives no
+# picture for this car. An assumption, not a measurement of any camera.
+# snapshot_timeout_s = 2.0
+#
+# Each further camera of this lane (the back camera), read the same way; with
+# frames_per_read at least the number of cameras, every camera gives a frame
+# per car.
+# [[camera.more]]
+# id               = "cam-2"
+# snapshot_url     = "http://192.0.2.11/axis-cgi/jpg/image.cgi?resolution=1920x1080"
+# credentials_file = "/etc/lane/camera-2.auth"
 
 [gate]
 # Momentary pulse on the vend relay. There is no close setting: the barrier
 # closes on its own safety closing loop, which is wired to the barrier. The
 # lane drives nothing on it; a lane that declares closing_loops = 1 ([loops]
-# below) READS it through its detector's second output.
+# below) READS it through its detector's second output. With a [gate_box] this
+# MUST be declared: the barrier maker's figure for its open input, 1 to 10000.
 vend_pulse_ms = 500
+
+# THE GATE BOX: the network I/O relay module in the lane's control panel
+# (Axis A9210 class, through Axis's port.cgi). Unset, the loops and the relay
+# are simulated and `serve` says so. Set, the lane reads every input below
+# about twenty times a second and pulses the relay once per open -- a pulse of
+# vend_pulse_ms, never a hold, and nothing here closes a barrier.
+#
+# EVERY PORT IS DECLARED, as the unit's own I/O page numbers it (from 1). An
+# input reads `active` when the unit says so, which follows the unit's own
+# setting for that input: set each so that a car on the loop (or the button
+# pressed) reads active. The inputs must match [loops] exactly -- a loop the
+# geometry declares with no input, or an input for a loop it does not declare,
+# is refused at startup, and so is one port used twice.
+#
+# The credential is a FILE, one line user:password, `chmod 600`; Digest only,
+# because it opens a barrier. A box that does not answer leaves every input
+# reading clear -- nothing arms, nothing opens -- and `vend_relay_fault` reads
+# `active` on the health route, which also refuses POST /v1/lane/vend.
+# [gate_box]
+# kind             = "axis_vapix"
+# url              = "http://192.0.2.20"   # the address only: no path or query
+# credentials_file = "/etc/lane/gate-box.auth"
+# relay_port       = 8
+# poll_interval_s  = 0.05   # how often the inputs are read; at most 0.5
+# read_timeout_s   = 1.0    # one read, past which the inputs are unknown
+# answer_margin_s  = 2.0    # how long past the pulse the unit may take to answer
+#
+# [gate_box.inputs]
+# arming_a             = 1  # L1, under the driver; every lane
+# arming_b             = 2  # L2, with arming_loops = 2
+# confirm_a            = 3  # L4, with closing_loops = 2
+# confirm_b            = 4  # L5, with closing_loops = 2
+# deactivate           = 5  # L0, with deactivate_loops = 1
+# barrier_closing_loop = 6  # L3's second output: required with closing_loops = 1,
+#                           # otherwise read and logged only
+# key_switch           = 7  # active = Open Parking runs this gate; read and logged
 
 [loops]
 # THE LANE'S LOOP GEOMETRY, AND THIS IS THE STANDARD INSTALLATION, as the

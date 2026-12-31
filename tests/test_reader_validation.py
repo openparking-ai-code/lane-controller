@@ -29,6 +29,7 @@ import json
 import logging
 import re
 
+from exit_world import ENTRY, a_cache
 from fake_platform import FakePlatform
 from lane_controller import reader as reader_module
 from lane_controller.platform_client import PlatformClient, PlatformUnreachable
@@ -41,7 +42,6 @@ from lane_controller.reader import (
     with_validation,
 )
 from lane_controller.sync import PlatformTransport
-from test_exit_decision import ENTRY, a_cache
 from test_reader_fee import RecordingReader, a_capped_platform, exit_lane, priced_record
 
 PHONE = "(202) 555-0143"

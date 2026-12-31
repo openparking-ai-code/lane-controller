@@ -105,7 +105,7 @@ def build(*, direction="entry", crossings=(), identities=None, closing_loops=1):
         ),
     )
     cache = DecisionCache()
-    cache.load([Rule(plate="BANNED-1", allow=False)], default_action="allow")
+    cache.load([Rule(plate="BANNED-1", allow=False)])
     vend = RecordingVendOutput()
     loops = ScriptedClosingLoops(list(crossings))
     controller = LaneController(
@@ -221,7 +221,7 @@ def test_the_closing_loop_occupied_with_no_vend_is_an_entry_nothing_admitted():
 def test_an_idle_occupancy_at_an_exit_is_not_an_entry():
     """As two loops: a car that left with nothing pending is logged, not an entry."""
     controller, vend, loops = build(direction="exit", identities=[BANNED], crossings=[(OCC, 3.0)])
-    controller.cache.load([Rule(plate="BANNED-1", allow=False)], default_action="deny")
+    controller.cache.load([Rule(plate="BANNED-1", allow=False)])
 
     controller.run_once()
     assert vend.vend_count == 0

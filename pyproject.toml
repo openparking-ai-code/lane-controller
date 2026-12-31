@@ -27,7 +27,13 @@ dependencies = [
   # lane's behaviour can change without a commit here. Bumping it is a
   # deliberate act with its own PR; `.github/scripts/check-rate-engine-pin.sh`
   # holds it to main.
-  "openparking-rate-engine @ git+https://github.com/openparking-ai-code/rate-engine@e780f1f6b9d73fb2e7972379f5c428683cec1722",
+  # THE SAME COMMIT AS THE PLATFORM'S `rate-engine.pin`: the platform prices
+  # the exit case the card is charged for, and this lane prices the number the
+  # driver reads; two engines would let the two disagree.
+  # `.github/scripts/check-rate-engine-pin-matches-platform.sh` holds them
+  # together, and tests/test_rate_engine_pin.py prices the platform's own
+  # pin cases here.
+  "openparking-rate-engine @ git+https://github.com/openparking-ai-code/rate-engine@74753882e5ceeb8b59af3e06b24f84e5821c167c",
 ]
 
 [project.optional-dependencies]

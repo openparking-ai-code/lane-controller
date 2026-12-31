@@ -24,6 +24,19 @@ log = logging.getLogger(__name__)
 
 SESSION_OPEN = "session_open"
 SESSION_CLOSE = "session_close"
+#: A car that LEFT WITH NOTHING PAID: `POST /api/v1/lane/left-unpaid`,
+#: its own route, because it carries the plate if read (docs/CONTRACT.md,
+#: "Left unpaid"). Its causes:
+LEFT_UNPAID = "left_unpaid"
+#: How often in one run a refused `left_unpaid` is sent again before it waits
+#: for the next run. It is never dropped: refused, it stays queued (and on disk)
+#: and the items behind it go on; after this many refusals it leaves this run's
+#: queue but stays in the outbox file, so the next start sends it again.
+LEFT_UNPAID_TRIES = 5
+#: The car crossed this exit's loops with nothing pending: no case, no pay.
+CAUSE_CROSSED_NOTHING_PENDING = "crossed_nothing_pending"
+#: The car left while its exit case still waited to be settled.
+CAUSE_LEFT_WAITING = "left_waiting"
 
 #: The largest log post this lane makes, in bytes of its body. The platform
 #: refuses a body over 1 MB with a 413; a quarter of that leaves room for
@@ -118,6 +131,16 @@ REASON_REVERSE = "closing_sequence_reverse"
 #: An arriving car whose descriptor matched the garage's banned list (U7f):
 #: refused at the entry, the gate shut. The `decision` event's reason.
 REASON_BANNED = "banned"
+#: An arriving car still LISTED AS PARKED: the lane's copy
+#: holds an open stay whose plate and whose look are this car's. Refused at the
+#: entry, the gate shut; never a refusal a QR may open. The `decision` event's
+#: reason, and the one the intercom names.
+REASON_LISTED_AS_PARKED = "listed_as_parked"
+#: The outbox record of that refusal, on its own route
+#: (`POST /api/v1/lane/listed-as-parked`): the open visit the car matched and
+#: the pictures taken at the refusal, so the platform writes its Exceptions row
+#: and alert. Outbox only, like a stay's open and close: it names a visit.
+LISTED_AS_PARKED_REFUSAL = "listed_as_parked"
 REASON_WINDOW_ELAPSED = "confirmation_window_elapsed"
 REASON_NO_CLOSING_LOOPS = "no_closing_loops_configured"
 REASON_ARMING_INCOMPLETE = "only_one_arming_loop_occupied"
@@ -205,8 +228,9 @@ def sync_rules(client: PlatformClient, cache: DecisionCache) -> dict | None:
 
     cache.load_payload(payload)
     log.info(
-        "rules synced: default=%s, %d plan(s), %d module register(s), %d open stay(s), cursor=%s",
-        cache.default_action, len(cache.plans), len(cache.entitlements), len(cache.stays),
+        "rules synced: takes daily parkers=%s, %d plan(s), %d module register(s), "
+        "%d open stay(s), cursor=%s",
+        cache.transient_available, len(cache.plans), len(cache.entitlements), len(cache.stays),
         cache.stays_cursor,
     )
     return payload
@@ -358,8 +382,15 @@ class PlatformTransport(EventTransport):
         client: PlatformClient,
         *,
         session_lookup: Callable[[str], dict | None] | None = None,
+        left_unpaid_events: bool = True,
     ) -> None:
         self._client = client
+        #: `[lane] left_unpaid_events`. Off, a `left_unpaid` still in the
+        #: outbox from when it was on is sent once: a platform with no such
+        #: route (404) ends it there, rather than every start trying again.
+        self.left_unpaid_events = left_unpaid_events
+        #: `left_unpaid` records let go: the switch off and the route not found.
+        self.left_unpaid_dropped = 0
         #: At an exit, how a close that carries no session id has its session
         #: named: the platform's open stay for the plate, asked as the close is
         #: DELIVERED -- on the drain's thread, never the lane's. None (an entry
@@ -395,13 +426,26 @@ class PlatformTransport(EventTransport):
         self.on_close_refused: Callable[[LaneEvent, Exception], None] | None = None
         #: The refusal `_guarded` last swallowed, for the caller to read.
         self.last_refused: Exception | None = None
+        #: How often this run's platform refused each `left_unpaid`, by event id.
+        self.left_unpaid_refusals: dict[str, int] = {}
+        #: `left_unpaid` records refused LEFT_UNPAID_TRIES times this run: out
+        #: of this run's queue, still in the outbox file. Counted, never dropped.
+        self.left_unpaid_held = 0
+        self._kept: set[str] = set()
+        self._on_disk_only: set[str] = set()
 
     def send(self, events: list[LaneEvent]) -> bool:
         plain: list[dict] = []
+        self._kept, self._on_disk_only = set(), set()
         try:
             for event in events:
                 if event.kind == SESSION_OPEN:
                     self._guarded(lambda e=event: self._open_session(e))
+                elif event.kind == LISTED_AS_PARKED_REFUSAL:
+                    self._guarded(lambda e=event: self._client.post_listed_as_parked(
+                        {"event_id": e.event_id, "occurred_at": to_iso(e.at), **e.detail}))
+                elif event.kind == LEFT_UNPAID:
+                    self._left_unpaid(event)
                 elif event.kind == SESSION_CLOSE:
                     self.last_refused = None
                     result = self._guarded(lambda e=event: self._close_session(e))
@@ -432,6 +476,44 @@ class PlatformTransport(EventTransport):
             log.info("platform unreachable, %d item(s) stay queued: %s", len(events), err)
             return False
         return True
+
+    def _left_unpaid(self, event: LaneEvent) -> None:
+        """A `left_unpaid` the platform refused is NOT dropped: it
+        stays queued and is sent again on the next flush, the items behind it
+        going on meanwhile; after LEFT_UNPAID_TRIES refusals this run it waits
+        in the outbox file for the next start. A record of a car that left
+        unpaid is the record the owner asked for, and losing it to one refusal
+        (a case the platform had not answered yet, `exit_id` null) lost it."""
+        self.last_refused = None
+        self._guarded(lambda: self._client.post_left_unpaid(
+            {"event_id": event.event_id, "occurred_at": to_iso(event.at), **event.detail}),
+            kept=True)
+        if self.last_refused is None:
+            self.left_unpaid_refusals.pop(event.event_id, None)
+            return
+        if not self.left_unpaid_events and getattr(self.last_refused, "status", None) == 404:
+            # THE SWITCH IS OFF AND THE PLATFORM HAS NO SUCH ROUTE: one try,
+            # and it ends here -- out of the queue and out of the outbox file.
+            self.left_unpaid_refusals.pop(event.event_id, None)
+            self.left_unpaid_dropped += 1
+            log.error("left_unpaid %s: no such route on the platform and left_unpaid_events "
+                      "is off; dropping it", event.event_id)
+            return
+        refused = self.left_unpaid_refusals.get(event.event_id, 0) + 1
+        self.left_unpaid_refusals[event.event_id] = refused
+        if refused < LEFT_UNPAID_TRIES:
+            self._kept.add(event.event_id)
+            log.warning("left_unpaid %s refused (%d of %d this run), kept queued",
+                        event.event_id, refused, LEFT_UNPAID_TRIES)
+            return
+        self._on_disk_only.add(event.event_id)
+        self.left_unpaid_held += 1
+        log.error("left_unpaid %s refused %d times, kept in the outbox file for the next start",
+                  event.event_id, refused)
+
+    def held_back(self) -> tuple[set[str], set[str]]:
+        """What the last send keeps: (still queued, out of the queue but kept on disk)."""
+        return set(self._kept), set(self._on_disk_only)
 
     def _post_log(self, plain: list[dict]) -> None:
         """Post log events, in halves while the body is larger than the
@@ -656,7 +738,7 @@ class PlatformTransport(EventTransport):
             return None
         return (found.get("session") or {}).get("id")
 
-    def _guarded(self, call):
+    def _guarded(self, call, *, kept: bool = False):
         """Run one platform call, dropping it if the platform refused it outright.
 
         A rejected item is poison: retrying it forever would block every later
@@ -676,7 +758,10 @@ class PlatformTransport(EventTransport):
             self.rejected += 1
             self._classify(err)
             self.last_refused = err
-            log.error("platform refused an item, dropping it: %s", err)
+            if kept:
+                log.error("platform refused an item, keeping it: %s", err)
+            else:
+                log.error("platform refused an item, dropping it: %s", err)
             return None
         # THE WAY BACK. A write the platform ACCEPTED is a platform that took
         # this lane's clock, so whatever it refused before is over: the skew is

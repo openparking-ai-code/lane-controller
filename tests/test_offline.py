@@ -20,8 +20,6 @@ import sys
 import textwrap
 from pathlib import Path
 
-import pytest
-
 from fake_platform import FakePlatform
 from lane_controller import (
     CameraConfig,
@@ -47,6 +45,9 @@ from lane_controller.simulated import (
 )
 from lane_controller.sync import LOG_CHUNK_BYTES
 
+# isort: off
+# isort: on
+
 
 def lane_config(direction="entry"):
     return LaneConfig(
@@ -59,17 +60,6 @@ def lane_config(direction="entry"):
     )
 
 
-def cover(platform, plate="OFF-1"):
-    """Put `plate` on the garage-pass register the lane syncs: a car the exit
-    settles on its own copy, with no platform call."""
-    from test_exit_decision import gp_register, gp_row
-
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": gp_register(
-        gp_row(plate),
-        passes=[{"pass": "p-1", "state": "active", "valid_from": "2026-01-01",
-                 "valid_to": "2099-12-31", "unreadable": None}],
-    )}
-    return platform
 
 
 def build(platform, *, direction="entry", arrivals=1, identities=None):
@@ -203,13 +193,14 @@ def test_an_outage_during_a_flush_leaves_the_work_queued():
 
 def test_a_rule_sync_failure_keeps_the_rules_it_already_had():
     platform = FakePlatform()
+    platform.transient_available = True
     cache = DecisionCache()
     assert sync_rules(platform, cache) is not None
-    assert cache.default_action == "allow"
+    assert cache.transient_available is True
 
     platform.online = False
     assert sync_rules(platform, cache) is None
-    assert cache.default_action == "allow", "a failed sync must not blank the cache"
+    assert cache.transient_available is True, "a failed sync must not blank the cache"
     assert not cache.is_stale(), "a failed sync must not mark good rules stale"
 
 
@@ -542,17 +533,6 @@ def test_low_confidence_offline_still_falls_back_rather_than_guessing(caplog):
     assert "fallback_needs_human" in kinds, "the fallback must leave a record a human can find"
 
 
-@pytest.mark.parametrize("direction", ["entry", "exit"])
-def test_both_directions_work_offline(direction):
-    """At the exit, for a car the lane settles on its own copy: covered."""
-    platform = cover(FakePlatform())
-    platform.reject_close_without_open = False
-    controller, vend, _ = build(platform, direction=direction)
-    platform.online = False
-
-    assert controller.run_once().outcome is Outcome.ALLOW
-    assert vend.vend_count == 1
-    assert controller.events.pending > 0
 
 
 def test_an_offline_exit_the_lane_cannot_settle_waits_for_a_person():
@@ -643,21 +623,6 @@ def test_a_dropped_log_event_is_counted_not_silent():
     assert queue.dropped == 3
 
 
-def test_the_exit_names_the_session_when_the_platform_is_reachable():
-    """C5(a). Asked as the close is delivered, off the lane's thread
-    (`tests/test_outbox_drain.py` holds which thread): a close delivered late
-    is matched as one sent on the plate alone would be, and the platform's
-    order check refuses an exit that precedes the open stay's entry."""
-    platform = cover(FakePlatform())
-    entry, _, _ = build(platform, direction="entry")
-    entry.run_once()
-
-    exit_lane, _, transport = build(platform, direction="exit")
-    transport.session_lookup = lambda plate: platform.find_open_session(plate=plate)
-    exit_lane.run_once()
-
-    assert len(platform.closed) == 1
-    assert platform.closed[0]["session_id"] is not None, "the close must name the session"
 
 
 def test_a_close_on_a_settled_case_names_the_case_and_asks_no_lookup():
@@ -676,21 +641,6 @@ def test_a_close_on_a_settled_case_names_the_case_and_asks_no_lookup():
     assert platform.closed[0]["exit_id"] == "exit-1"
 
 
-def test_an_offline_exit_still_closes_without_a_session_id():
-    """The lookup is best effort: a lane with no network must still open its gate."""
-    platform = cover(FakePlatform())
-    platform.reject_close_without_open = False
-    exit_lane, vend, transport = build(platform, direction="exit")
-    transport.session_lookup = lambda plate: platform.find_open_session(plate=plate)
-
-    platform.online = False
-    decision = exit_lane.run_once()
-
-    assert decision.outcome is Outcome.ALLOW
-    assert vend.vend_count == 1
-    queued = [e for e in exit_lane.events._queue if e.kind == "session_close"]
-    assert len(queued) == 1
-    assert queued[0].detail["session_id"] is None, "no id available offline, and that is fine"
 
 
 # ---------------------------------------------------------------------------

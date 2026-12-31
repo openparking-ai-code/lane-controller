@@ -59,10 +59,15 @@ def test_no_plate_falls_back(cache):
     assert decision.fallback is Fallback.NO_PLATE_READ
 
 
-def test_unknown_plate_falls_back_rather_than_denying(cache):
+def test_unknown_plate_is_a_daily_parker_at_a_garage_that_has_not_said(cache):
+    """2026-11-08: a car with no rule is the ordinary daily parker. At a garage
+    that has not said what it takes it comes in, as every garage's default
+    (`allow`) let it; at an exit it is let out."""
     decision = decide(identity(plate="NEVER-SEEN"), cache, confidence_threshold=0.85)
-    assert decision.outcome is Outcome.FALLBACK
-    assert decision.fallback is Fallback.UNKNOWN_VEHICLE
+    assert decision.outcome is Outcome.ALLOW
+    leaving = decide(identity(plate="NEVER-SEEN"), cache, confidence_threshold=0.85,
+                     direction="exit")
+    assert leaving.outcome is Outcome.ALLOW
 
 
 def test_stale_rules_fall_back():

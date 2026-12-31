@@ -146,7 +146,6 @@ def a_lane(
     )
     cache = DecisionCache()
     cache.load([])
-    cache.default_action = "allow"
     loop = EdgeLoop()
     deactivate = OccupancyLoopInput(False) if deactivate_loops else None
     controller = LaneController(

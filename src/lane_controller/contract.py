@@ -735,12 +735,18 @@ class HealthState(StrEnum):
 SOURCES: dict[MalfunctionCode, Source] = {
     MalfunctionCode.BOOM_DID_NOT_RISE: Source.NO_SOURCE,
     MalfunctionCode.BOOM_DID_NOT_CLOSE: Source.NO_SOURCE,
-    MalfunctionCode.VEND_RELAY_FAULT: Source.NO_SOURCE,
+    # MEASURED where a gate box drives the relay (`axis_io.py`): `active` while
+    # the box does not answer its input reads or refused the last pulse.
+    # `unknown` on a lane whose relay is simulated, and never `ok`.
+    MalfunctionCode.VEND_RELAY_FAULT: Source.MEASURED,
     MalfunctionCode.ARMING_LOOP_STUCK_OCCUPIED: Source.MEASURED,
     MalfunctionCode.DEACTIVATE_LOOP_STUCK_OCCUPIED: Source.MEASURED,
     MalfunctionCode.ARMING_LOOPS_DISAGREE: Source.NOT_MEASURED,
     MalfunctionCode.CLOSING_LOOPS_NEVER_FIRING: Source.MEASURED,
-    MalfunctionCode.CAMERA_FEED_LOST: Source.NOT_MEASURED,
+    # MEASURED where the snapshot driver reads the cameras (`snapshot.py`):
+    # `active` while a camera's last snapshot failed. `unknown` on a simulated
+    # camera, before the first car, and never `ok`.
+    MalfunctionCode.CAMERA_FEED_LOST: Source.MEASURED,
     MalfunctionCode.CAMERA_FEED_FROZEN: Source.NO_SOURCE,
     MalfunctionCode.LENS_OBSTRUCTED_OR_DARK: Source.NOT_MEASURED,
     MalfunctionCode.REFERENCE_NOT_RECOGNISED: Source.NOT_MEASURED,
@@ -931,7 +937,7 @@ class EventPage:
     pictures_dropped: int = 0
 
     def to_dict(self) -> dict:
-        return {
+        page = {
             "contract_version": CONTRACT_VERSION,
             "cursor": self.cursor,
             "reset": self.reset,
@@ -939,6 +945,7 @@ class EventPage:
             "pictures_dropped": self.pictures_dropped,
             "events": list(self.events),
         }
+        return page
 
 
 # ---------------------------------------------------------------------------

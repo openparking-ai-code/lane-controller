@@ -31,6 +31,7 @@ from lane_controller import (
     LaneConfig,
     LaneController,
     LoopConfig,
+    Rule,
     VehicleIdentity,
 )
 from lane_controller.contract import (
@@ -41,7 +42,7 @@ from lane_controller.contract import (
     VendAuthority,
     VendRefusal,
 )
-from lane_controller.interfaces import ClosingSequence, Unavailable
+from lane_controller.interfaces import ClosingSequence, Unavailable, VendNotSent
 from lane_controller.service import LaneService, make_server
 from lane_controller.simulated import (
     CannedCameraFeed,
@@ -70,7 +71,7 @@ def a_lane(
     crossings=None,
     *,
     direction="entry",
-    default_action="allow",
+    rules=(),
     events=None,
     clock=None,
     window=10.0,
@@ -94,8 +95,7 @@ def a_lane(
         **config_kwargs,
     )
     cache = DecisionCache()
-    cache.load([])
-    cache.default_action = default_action
+    cache.load(list(rules))
     return LaneController(
         config,
         loop=SimulatedLoopInput(arrivals=1),
@@ -583,7 +583,8 @@ def test_an_allow_has_already_vended_and_is_not_completable():
     [VendAuthority.DISPLAY_CODE_CONFIRMED, VendAuthority.HUMAN_OPEN_AND_FLAG],
 )
 def test_a_deny_is_a_rule_and_only_human_open_now_overrides_it(authority):
-    controller = a_lane_awaiting_a_completion(identities=READABLE, default_action="deny")
+    controller = a_lane_awaiting_a_completion(
+        identities=READABLE, rules=[Rule(plate=READABLE[0].plate, allow=False)])
     service = LaneService(controller)
     assert controller.last_decision.outcome.value == "deny"
 
@@ -595,7 +596,8 @@ def test_a_deny_is_a_rule_and_only_human_open_now_overrides_it(authority):
 
 
 def test_human_open_now_on_a_deny_vends_and_records_the_override():
-    controller = a_lane_awaiting_a_completion(identities=READABLE, default_action="deny")
+    controller = a_lane_awaiting_a_completion(
+        identities=READABLE, rules=[Rule(plate=READABLE[0].plate, allow=False)])
     service = LaneService(controller)
 
     status, accepted = complete(service, controller, authority=VendAuthority.HUMAN_OPEN_NOW)
@@ -1537,3 +1539,138 @@ def test_a_credential_in_a_non_ascii_query_is_still_caught_by_value():
     with serving(make_server(service, port=0, token=READ_TOKEN, act_token=ACT_TOKEN)) as base:
         assert _raw(base, "GET", f"/v1/lane?zz={ACT_TOKEN}") == 401
         assert _raw(base, "GET", f"/v1/lane?zz={READ_TOKEN}") == 401
+
+
+# ---------------------------------------------------------------------------
+# A FAILED PULSE -- answered, and never a decision used up for nothing
+# ---------------------------------------------------------------------------
+
+
+class FlakyRelay(RecordingVendOutput):
+    """A relay whose first `failures` pulses raise `error`, then work."""
+
+    def __init__(self, error: Exception, failures: int = 1) -> None:
+        super().__init__()
+        self.error = error
+        self.failures = failures
+
+    def vend(self, reason: str) -> None:
+        if self.failures:
+            self.failures -= 1
+            raise self.error
+        super().vend(reason)
+
+
+def test_a_pulse_that_certainly_did_not_happen_gives_the_decision_back():
+    """The relay was not reached: nothing opened, so nothing is used up. The
+    call is answered as the malfunction it is, and the person's retry opens
+    once the fault is fixed -- once."""
+    controller = a_lane_awaiting_a_completion()
+    controller.vend = FlakyRelay(VendNotSent("the relay was not reached"))
+    service = LaneService(controller)
+    status, refused = complete(service, controller)
+    assert status == 409, refused
+    assert refused["code"] == VendRefusal.MALFUNCTION_ACTIVE.value
+    assert refused["malfunction"] == MalfunctionCode.VEND_RELAY_FAULT.value
+    assert controller.vend.vend_count == 0
+    assert controller.last_decision_completed_at is None, "the decision is given back"
+
+    # The fault fixed: the same call opens, and only once.
+    status, accepted = complete(service, controller)
+    assert status == 202, accepted
+    assert controller.vend.vend_count == 1
+    status, again = complete(service, controller, key="KEY-002")
+    assert status == 409 and again["code"] == VendRefusal.ALREADY_COMPLETED.value
+    assert controller.vend.vend_count == 1
+    settled(service)
+
+
+def an_allowing_lane():
+    """A lane that reads a known car and decides `allow` at once."""
+    return a_lane(
+        identities=READABLE,
+        rules=[Rule(plate=READABLE[0].plate, allow=True)],
+        crossings=[(ClosingSequence.FORWARD, 0.0)],
+    )
+
+
+def test_an_automatic_open_that_certainly_did_not_happen_can_still_be_completed():
+    """The relay was not reached on an `allow`: the car is still there, so a
+    person's open completes the decision -- once."""
+    controller = an_allowing_lane()
+    controller.vend = FlakyRelay(VendNotSent("the relay was not reached"))
+    with pytest.raises(VendNotSent):
+        controller.run_once()
+    assert controller.last_decision.outcome.value == "allow"
+    assert controller.vend.vend_count == 0
+    service = LaneService(controller)
+    status, accepted = complete(service, controller)
+    assert status == 202, accepted
+    assert controller.vend.vend_count == 1
+    status, again = complete(service, controller, key="KEY-002")
+    assert status == 409 and again["code"] == VendRefusal.ALREADY_COMPLETED.value
+    assert controller.vend.vend_count == 1
+    settled(service)
+
+
+def test_a_held_automatic_open_ends_with_its_car():
+    """The hold is the held car's. The next car is let out by the lane itself,
+    and a person's open then is refused: the first car's hold does not make the
+    second car's `allow` completable -- one pulse, the second car's own."""
+    ticks = iter(range(10_000))
+    controller = a_lane(
+        identities=READABLE,
+        rules=[Rule(plate=READABLE[0].plate, allow=True)],
+        crossings=[(ClosingSequence.FORWARD, 0.0), (ClosingSequence.FORWARD, 0.0)],
+        clock=lambda: 1_790_000_000.0 + next(ticks),
+    )
+    controller.loop = SimulatedLoopInput(arrivals=2)
+    controller.vend = FlakyRelay(VendNotSent("the relay was not reached"))
+    with pytest.raises(VendNotSent):
+        controller.run_once()
+    assert controller.allow_held()
+    controller.loop.clear()
+    second = controller.run_once()
+    assert second is not None and second.outcome.value == "allow"
+    assert controller.vend.vend_count == 1, "the next car was not let out"
+    assert not controller.allow_held(), "the first car's hold outlived it"
+    service = LaneService(controller)
+    status, refused = complete(service, controller)
+    assert status == 409, refused
+    assert refused["code"] in (
+        VendRefusal.NOT_COMPLETABLE.value, VendRefusal.ALREADY_COMPLETED.value
+    ), refused
+    assert controller.vend.vend_count == 1, "the second car's allow was pulsed twice"
+
+
+def test_an_automatic_open_the_relay_did_not_confirm_is_not_completed_again():
+    """Sent and not confirmed on an `allow`: it may have opened, so the vend
+    route still refuses to complete it -- one decision is never two vends."""
+    controller = an_allowing_lane()
+    controller.vend = FlakyRelay(TimeoutError("no answer in time"))
+    with pytest.raises(TimeoutError):
+        controller.run_once()
+    service = LaneService(controller)
+    status, refused = complete(service, controller)
+    assert status == 409 and refused["code"] == VendRefusal.NOT_COMPLETABLE.value
+    assert controller.vend.vend_count == 0
+
+
+def test_a_pulse_the_relay_did_not_confirm_keeps_the_decision_and_is_answered():
+    """Sent and not confirmed: the barrier may have opened, so the decision
+    stays used -- one decision is never two vends -- and the caller is told,
+    over the socket, rather than left with no answer at all."""
+    controller = a_lane_awaiting_a_completion()
+    controller.vend = FlakyRelay(TimeoutError("no answer in time"))
+    service = LaneService(controller)
+    with serving(make_server(service, port=0, token=READ_TOKEN, act_token=ACT_TOKEN)) as base:
+        status, failed = _post(base, "/v1/lane/vend", body(controller), token=ACT_TOKEN)
+        assert status == 502, failed
+        assert failed["code"] == "vend_unconfirmed", "a fixed code a caller can act on"
+        assert "may have opened" in failed["error"]
+        assert failed["contract_version"] == CONTRACT_VERSION
+        assert controller.last_decision_completed_at is not None, "the decision stays used"
+
+        status, again = _post(base, "/v1/lane/vend", body(controller), token=ACT_TOKEN)
+        assert status == 409 and again["code"] == VendRefusal.ALREADY_COMPLETED.value
+    assert controller.vend.vend_count == 0

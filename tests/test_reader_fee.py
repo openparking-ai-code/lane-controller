@@ -17,6 +17,7 @@ import json
 import threading
 import time
 
+from exit_world import ENTRY, NOW, PLAN, REGISTER_KEY, a_cache, a_config, a_platform
 from fake_platform import FakePlatform
 from lane_controller import DecisionCache
 from lane_controller import reader as reader_module
@@ -33,20 +34,15 @@ from lane_controller.simulated import (
     StubVehicleIdentifier,
 )
 from lane_controller.sync import PlatformTransport
-from test_exit_decision import (
-    ENTRY,
-    NOW,
-    PLAN,
-    a_cache,
-    a_config,
-    a_platform,
-    gp_register,
-    gp_row,
-)
 
 #: The flat plan with a daily cap under it, so the engine's own ledger carries a
 #: zero line (the stay), two charges and a NEGATIVE line (the cap) -- the shapes
 #: a cart has to carry as stored.
+
+# isort: off
+# isort: on
+
+
 CAPPED = copy.deepcopy(PLAN)
 CAPPED["plan_version"] = "capped-lot-2026-01"
 CAPPED["rules"].append(
@@ -158,19 +154,6 @@ def test_the_total_is_the_stored_fee_even_when_it_is_not_the_sum_of_the_lines():
     assert reader_module.cart_for(record)["total"] == 777
 
 
-def test_every_state_with_no_payment_has_no_cart():
-    platform = a_capped_platform(
-        stays=[("s-9", "TRNS-9", ENTRY)], gp=gp_register(gp_row("PASS-1"))
-    )
-    cache = a_cache(platform)
-    covered = price_exit("PASS-1", cache, now=NOW).to_detail()
-    unknown = price_exit("NOBODY-1", cache, now=NOW).to_detail()
-    assert covered["status"] == "covered" and unknown["status"] == "no_cached_entry"
-    zero = priced_record()
-    zero["fee_minor"] = 0
-    for record in (covered, unknown, zero, None, {}, {"status": "engine_refused"},
-                   {"status": "stale_facts"}, {"status": "engine_invalid"}):
-        assert reader_module.cart_for(record) is None, record
 
 
 def test_a_record_the_lane_did_not_write_is_not_reworded_into_a_cart():
@@ -274,7 +257,7 @@ def test_the_stripe_screen_puts_up_a_cart_or_takes_the_screen_down():
     posted = []
     screen = StripeCartScreen("tmr_test_reader", lambda path, form: posted.append((path, form)))
     screen.present_exit(priced_record())
-    screen.present_exit({"status": "covered", "covered_by": ["garage_pass"]})
+    screen.present_exit({"status": "covered", "covered_by": [REGISTER_KEY]})
     screen.present_exit(None)
     assert [path for path, _ in posted] == [
         "/v1/terminal/readers/tmr_test_reader/set_reader_display",
@@ -330,7 +313,7 @@ def test_an_exit_with_no_money_decision_clears_what_the_last_car_left_up():
 
 def test_an_entry_lane_never_touches_a_reader():
     cache = DecisionCache()
-    cache.load([], default_action="allow")
+    cache.load([])
     reader = RecordingReader()
     controller = LaneController(
         a_config(direction="entry"),

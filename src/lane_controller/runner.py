@@ -31,7 +31,7 @@ still rules", and `is_stale` is what eventually stops the lane trusting
 them). It is not appended to the event outbox, because the platform accepts
 a closed set of event kinds and `refresh_failed` is not among them -- a lane
 ahead of its platform is refused 400 -- and it is not a health code, because
-`MalfunctionCode` is a closed set pinned by the gate agent. Both are named
+`MalfunctionCode` is a closed set pinned elsewhere. Both are named
 here as the places it would go; neither is changed by this round.
 
 A THREAD THAT DIES SILENTLY IS A LANE THAT STOPS SERVING CARS WITH ITS

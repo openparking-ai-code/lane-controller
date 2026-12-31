@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from exit_world import REGISTER_KEY
 from fake_platform import FakePlatform
 from lane_controller import CameraConfig, DecisionCache, GateConfig, LaneConfig, Rule, cli
 from lane_controller.durable import (
@@ -79,7 +80,8 @@ def holds_no_personal_data(state) -> bool:
 
 def filled_platform() -> FakePlatform:
     platform = FakePlatform()
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": A_REGISTER}
+    platform.transient_available = True
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": A_REGISTER}
     platform.stay_opened("s-1", plate="CAR-1")
     return platform
 
@@ -104,10 +106,10 @@ def test_the_whole_cache_survives_a_restart_with_the_platform_unreachable(cache_
     second = DecisionCache(max_age_seconds=3600, store=DurableStore(path))
     assert sync_rules(platform, second) is None, "the premise: the platform is unreachable"
     assert not second.is_stale()
-    assert second.default_action == "allow"
+    assert second.transient_available is True
     assert second.plans == first.plans
     assert second.space_class == "standard"
-    assert second.entitlements["garage_pass"]["register"] == A_REGISTER
+    assert second.entitlements[REGISTER_KEY]["register"] == A_REGISTER
     assert second.entitlements_complete is True
     assert second.stays == first.stays and second.stays_cursor == "2"
     assert second.state() == first.state(), "everything the first held, the second holds"
@@ -221,8 +223,9 @@ def test_a_cache_past_its_bound_is_wiped_from_memory_and_disk_and_not_restored(c
     assert cache.is_stale()
     assert holds_no_personal_data(DurableStore(path).read()), "the file still holds the plates"
     # what outlives it is the garage's entry settings, which name no car
-    assert cache.default_action == "allow"
-    assert DurableStore(path).read()["default_action"] == "allow"
+    assert cache.transient_available is True
+    assert DurableStore(path).read()["transient_available"] is True
+    assert "default_action" not in DurableStore(path).read(), "an old setting is not written"
     # and a second call is a no-op, not a second wipe
     assert cache.expire_if_past_bound(now=refreshed + 9999) is False
 
@@ -238,7 +241,7 @@ def test_a_store_older_than_the_bound_is_wiped_on_start_never_read_into_memory(c
     assert holds_no_personal_data(DurableStore(path).read()), (
         "a store past its bound survived the start"
     )
-    assert restarted.default_action == "allow", "the garage's settings did not"
+    assert restarted.transient_available is True, "the garage's settings did not"
 
 
 def test_the_bound_is_the_staleness_age_one_number(cache_dir):
@@ -289,14 +292,14 @@ def test_a_refresh_replaces_the_file_whole_so_a_plate_that_left_is_gone_from_the
     sync_rules(platform, cache)
     assert "PASS-1" in path.read_bytes().decode("utf-8", "replace")
     emptied = {"garage": "gp-1", "registrations": []}
-    platform.entitlements["garage_pass"] = {"consulted": True, "register": emptied}
+    platform.entitlements[REGISTER_KEY] = {"consulted": True, "register": emptied}
     platform.stay_closed("s-1")
     sync_rules(platform, cache)
     text = DurableStore(path).read()
     assert "PASS-1" not in str(text) and text["stays"] == {}
     # the bytes on disk may still hold the old page until SQLite reuses it:
     # VACUUM is not this round's claim; the READ is what the next process gets
-    assert DurableStore(path).read()["entitlements"]["garage_pass"]["register"] == emptied
+    assert DurableStore(path).read()["entitlements"][REGISTER_KEY]["register"] == emptied
 
 
 # ---------------------------------------------------------------------------
