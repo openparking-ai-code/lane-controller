@@ -33,7 +33,7 @@ dependencies = [
   # `.github/scripts/check-rate-engine-pin-matches-platform.sh` holds them
   # together, and tests/test_rate_engine_pin.py prices the platform's own
   # pin cases here.
-  "openparking-rate-engine @ git+https://github.com/openparking-ai-code/rate-engine@74753882e5ceeb8b59af3e06b24f84e5821c167c",
+  "openparking-rate-engine @ git+https://github.com/openparking-ai-code/rate-engine@c7a20294ed9f0f403412baf84b42aa1e31ba3a74",
 ]
 
 [project.optional-dependencies]
